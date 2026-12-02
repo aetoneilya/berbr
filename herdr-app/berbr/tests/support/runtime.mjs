@@ -33,6 +33,10 @@ export const image = path => Object.assign(div().child(path), {asset:{kind:"imag
 export class View {}
 export const Input = {new:input => Object.assign(div(), {input})};
 export const Switch = {new:id => div().id(id)};
+export const ScrollHandle = {new:() => {
+  const calls = [];
+  return {calls, scroll_to_item(index) {calls.push(index);}, release() {return true;}};
+}};
 export const InputState = {new:({value, placeholder}) => {
   const listeners = new Map();
   return {placeholder, on:(event, fn) => listeners.set(event, fn), focus() {}, value:() => value,
@@ -43,6 +47,7 @@ export const TextareaState = {new:options => Object.assign(InputState.new(option
 export const TextView = {html:(_id, text) => div().child(text), markdown:(_id, text) => div().child(text)};
 export const state = {props:{}, spaces:[], agents:[], shared:new Map(), calls:[], overlays:[], notices:[], execs:[]};
 export const appHome = () => "/test";
+export const checking = () => Boolean(state.checking);
 export const focused = () => state.focused ?? null;
 export const props = () => state.props;
 export const spaces = () => state.spaces;

@@ -163,8 +163,8 @@ export function agentActivity(title, app, treeName) {
   for (const prefix of names.filter(Boolean)) {
     const start = text.slice(0, prefix.length).replace(/[-_]/g, " ");
     if (start.toLowerCase() === prefix.toLowerCase() &&
-        (!text[prefix.length] || /^[\s:—–-]/.test(text.slice(prefix.length)))) {
-      text = text.slice(prefix.length).replace(/^[\s:—–-]+/, "").trim();
+        (!text[prefix.length] || /^[\s:·•—–-]/u.test(text.slice(prefix.length)))) {
+      text = text.slice(prefix.length).replace(/^[\s:·•—–-]+/u, "").trim();
       break;
     }
   }
@@ -316,6 +316,34 @@ export function mrPills(mr, {historical = false, state = mr?.state?.toLowerCase(
       pill = {...pill, spin:false, glyph:pill.spin ? "clock" : pill.glyph};
     return historical ? {...pill, tone:"dim"} : pill;
   });
+}
+
+export const mrSectionLabels = {
+  needs:"Needs attention", ready:"Ready to merge", review:"In review", draft:"Drafts", done:"Completed",
+};
+
+export function groupMrSections(mrs = [], {showCompleted = false, query = "", collapsed = new Set()} = {}) {
+  const needle = String(query ?? "").trim().toLowerCase();
+  const sections = Object.entries(mrSectionLabels).map(([id, label]) => ({id, label, rows:[]}));
+  const byId = new Map(sections.map(section => [section.id, section]));
+  for (const mr of mrs) {
+    if (!showCompleted && mr.completed) continue;
+    if (needle && !mr.searchText.includes(needle)) continue;
+    const flags = mrFlags(mr);
+    const bucket = mr.completed ? "done"
+      : flags.needsYou ? "needs"
+      : flags.ready ? "ready"
+      : flags.draft ? "draft" : "review";
+    byId.get(bucket).rows.push(mr);
+  }
+  return sections.filter(section => section.rows.length > 0).map(section => ({
+    ...section,
+    expanded:Boolean(needle) || !collapsed?.has(section.id),
+  }));
+}
+
+export function isGenericWaitingTitle(text) {
+  return /^(?:waiting(?:\s+for\s+(?:you|your\s+answer|input))?|blocked)$/i.test(String(text ?? "").trim());
 }
 
 export function mrListPills(mr) {
@@ -509,7 +537,11 @@ export function taskDetail(row, liveAgents = [], liveByTerminal = new Map(liveAg
   }
   for (const tree of trees) tree.tickets = tree.mr ? [...associations.get(mrKey(tree.mr))] : [];
   for (const entry of loose.values()) entry.tickets = [...associations.get(mrKey(entry.row))];
-  const paragraph = cleanObsidian(beforeMachineSection(row?.body)).split(/\n\s*\n/).map(plainParagraph).find(Boolean) ?? "";
+  const current = currentStatePreview(row);
+  const currentState = cleanObsidian(current.text);
+  const {paragraph, singleBlock} = extractTaskGoal(row, currentState);
+  const excerpt = paragraph && (paragraph.length > 240 || (row?.body_truncated && singleBlock))
+    ? `${paragraph.slice(0, 239).trimEnd()}…` : paragraph;
   return {
     tickets:{open:tickets.filter(item => !isClosedTicket(item)), closed:tickets.filter(isClosedTicket)},
     trees,
@@ -517,9 +549,39 @@ export function taskDetail(row, liveAgents = [], liveByTerminal = new Map(liveAg
     openMrs:[...loose.values()].filter(item => ["opened", "open"].includes(item.row.state?.toLowerCase())),
     history:[...loose.values()].filter(item => ["merged", "closed"].includes(item.row.state?.toLowerCase())),
     subtasks:children.filter(item => item.kind === "task"),
-    excerpt:paragraph && (paragraph.length > 240 || row?.body_truncated)
-      ? `${paragraph.slice(0, 239).trimEnd()}…` : paragraph,
+    excerpt,
+    currentState,
+    currentStateTruncated:current.truncated,
+    stateItems:summarizeCurrentState(currentState, row, excerpt),
   };
+}
+
+// Older backends may include Current state only in body. Do not read the note
+// file during panel refreshes; the explicit new field is authoritative.
+function currentStatePreview(row) {
+  if (row?.current_state !== undefined)
+    return {text:String(row.current_state ?? ""), truncated:row.current_state_truncated === true};
+  const body = String(row?.body ?? "");
+  let fence = null, start = null, end = body.length;
+  for (const match of body.matchAll(/^.*(?:\n|$)/gm)) {
+    const line = match[0].replace(/[\r\n]+$/, "");
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length &&
+          !line.slice(marker[0].length).trim()) fence = null;
+    } else if (!fence) {
+      const heading = line.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)/);
+      if (!heading) continue;
+      if (start !== null && heading[1].length <= 2) { end = match.index; break; }
+      if (heading[1] === "##" && (heading[2] ?? "").trim().replace(/#+$/, "").trim() === "Current state")
+        start = match.index + match[0].length;
+    }
+  }
+  if (start === null) return {text:"", truncated:false};
+  const text = body.slice(start, end).trim();
+  return {text:text.slice(0, 8192).replace(/[\uD800-\uDBFF]$/, ""),
+    truncated:text.length > 8192 || (end === body.length && row?.body_truncated === true)};
 }
 
 function beforeMachineSection(body) {
@@ -531,19 +593,210 @@ function beforeMachineSection(body) {
       if (!fence) fence = marker[1];
       else if (marker[1][0] === fence[0] && marker[1].length >= fence.length &&
           !lines[index].slice(marker[0].length).trim()) fence = null;
-    } else if (!fence && /^ {0,3}#{2,6}[ \t]+(?:agent notes|sessions|сессии)[ \t]*#*[ \t]*$/i.test(lines[index]))
+    } else if (!fence && (/^ {0,3}##[ \t]+Current state[ \t]*#*[ \t]*$/.test(lines[index]) ||
+        /^ {0,3}#{2,6}[ \t]+(?:agent notes|sessions|сессии)[ \t]*#*[ \t]*$/i.test(lines[index])))
       return lines.slice(0, index).join("\n");
   }
   return lines.join("\n");
 }
 
 function plainParagraph(text) {
-  return text.replace(/^\s{0,3}#{1,6}\s+/gm, "")
+  return String(text ?? "").replace(/^\s{0,3}#{1,6}\s+/gm, "")
     .replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, "")
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/(\*\*|__)(.*?)\1/g, "$2").replace(/\*([^*]+)\*/g, "$1")
     .replace(/(^|\W)_([^_]+)_(?=\W|$)/g, "$1$2").replace(/`+([^`]*?)`+/g, "$1")
     .replace(/\s+/g, " ").trim();
+}
+
+function normalizeComparable(text) {
+  return plainParagraph(text).toLowerCase()
+    .replace(/^[a-z][a-z0-9]*-\d+[:\s—–-]+/i, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+function splitSentences(text) {
+  return String(text ?? "").split(/(?<=[.!?])\s+(?=[А-ЯЁA-Z«"“0-9])/u).map(part => part.trim()).filter(Boolean);
+}
+
+const AGENT_META_SENTENCE = /^(?:прочитай(?:те)?(?:\s|$)|прочитать,\s+подтвердить|на\s+старте\s+прочита|начни(?:те)?\s+с\s+чтения|сначала\s+читать\s+соответствующий|убедись,\s+что\s+(?:новая\s+)?ветка|если\s+ветка\s+новая|сообщи(?:те)?\s+кратко,\s+что\s+контекст|(?:после\s+проверки\s+)?жди(?:те)?\s+(?:следующей|дальнейшей)?\s*команды|(?:самостоятельно\s+)?не\s+(?:начинать|начинай|пушить|пушь|создавать|создавай)|без\s+коммитов[\/\s,]|первый\s+шаг\s+—\s+план\s+по\s+mr.*согласование|создание\s+этой\s+задачи\s+—|(?:создано|передача)\s+по\s+(?:прямому\s+|прямой\s+)?(?:запросу|просьбе)|работать\s+в\s+новом\s+worktree|заметки\s+задачи\s+менять\s+через\s+berbr|канон:\s|skills:\s|read\s+the\s+(?:full\s+)?(?:brief|supplied\s+task\s+note|task\s+context)|no\s+commits(?:\s*,?\s*pushes|\s+or\s+pushes)|test\s+affected\s+behavior\.?$|preserve\s+legacy\s+brief\s+recognition)/iu;
+
+function stripGoalMeta(text) {
+  const kept = splitSentences(text).filter(sentence => !AGENT_META_SENTENCE.test(sentence));
+  let joined = kept.join(" ").trim();
+  const goal = joined.match(/^(?:финальная\s+цель|цель|предложение|goal|objective)\s*(?:—|–|-|:)\s*(.+)$/iu);
+  if (goal) joined = goal[1].charAt(0).toUpperCase() + goal[1].slice(1);
+  return joined;
+}
+
+function extractTaskGoal(row, currentState = "") {
+  const titleNorm = normalizeComparable(row?.title ?? row?.label ?? "");
+  const rawBlocks = cleanObsidian(beforeMachineSection(row?.body)).split(/\n\s*\n/).map(block => block.trim()).filter(Boolean);
+  let candidate = "", explicitGoal = "";
+  for (const block of rawBlocks.slice(0, 8)) {
+    if (!block.includes("\n") && /^\s{0,3}#{1,6}\s+/.test(block)) {
+      const headingNorm = normalizeComparable(block);
+      if (!headingNorm || (titleNorm && (headingNorm === titleNorm || titleNorm.includes(headingNorm) || headingNorm.includes(titleNorm))) ||
+          /^(?:порядок работы|контекст|описание|overview|summary|user approved)/iu.test(headingNorm)) continue;
+    }
+    const lines = block.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (lines.length > 1 && /^(?:референсы|references)$/iu.test(lines[0]) &&
+        lines.slice(1).every(line => /^[?\s]*[A-Z][A-Za-z0-9_.*×\s]+$/.test(line))) continue;
+    const plain = plainParagraph(block);
+    if (!explicitGoal && /^(?:.*[.!?]\s+)?(?:финальная\s+цель|цель|предложение|goal|objective)\s*(?:—|–|-|:)\s+/iu.test(plain)) {
+      const match = plain.match(/(?:финальная\s+цель|цель|предложение|goal|objective)\s*(?:—|–|-|:)\s*(.+)$/iu);
+      if (match) explicitGoal = stripGoalMeta(match[1].charAt(0).toUpperCase() + match[1].slice(1));
+    }
+    if (!candidate) {
+      const cleaned = stripGoalMeta(plain);
+      if (cleaned && !(titleNorm && normalizeComparable(cleaned) === titleNorm)) candidate = cleaned;
+    }
+  }
+  if (explicitGoal && (!candidate || candidate.endsWith(":") || /\/(?:private\/)?tmp\//.test(candidate)))
+    candidate = explicitGoal;
+  const outcomeMatch = String(currentState ?? "")
+    .match(/^ {0,3}###+[ \t]+(?:Intended outcome|Цель|Goal)[ \t]*\r?\n([\s\S]*?)(?=^ {0,3}#{1,6}[ \t]|$)/imu);
+  if (outcomeMatch) {
+    const outcome = stripGoalMeta(plainParagraph(outcomeMatch[1].trim().split(/\n\s*\n/)[0]));
+    if (outcome && !(titleNorm && normalizeComparable(outcome) === titleNorm) &&
+        (!candidate || /\/(?:private\/)?tmp\//.test(candidate)))
+      return {paragraph:outcome, singleBlock:false};
+  }
+  return {paragraph:candidate, singleBlock:rawBlocks.length <= 1};
+}
+
+const MONTH_INDEX = {jan:1, feb:2, mar:3, apr:4, may:5, jun:6, jul:7, aug:8, sep:9, oct:10, nov:11, dec:12,
+  "янв":1, "фев":2, "мар":3, "апр":4, "мая":5, "май":5, "июн":6, "июл":7, "авг":8, "сен":9, "окт":10, "ноя":11, "дек":12};
+
+function headingDateScore(heading) {
+  let match = heading.match(/(?:^|[^\p{L}\p{N}])(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|янв[а-я]*|фев[а-я]*|мар[а-я]*|апр[а-я]*|ма[яй]|июн[а-я]*|июл[а-я]*|авг[а-я]*|сен[а-я]*|окт[а-я]*|ноя[а-я]*|дек[а-я]*)(?=$|[^\p{L}])/iu);
+  if (match) {
+    const month = MONTH_INDEX[match[2].slice(0, 3).toLowerCase()];
+    if (month) return month * 100 + Number(match[1]);
+  }
+  match = heading.match(/(?:^|[^\d])(\d{1,2})\.(\d{2})(?:\.\d{2,4})?(?=$|[^\d])/);
+  if (match && Number(match[2]) >= 1 && Number(match[2]) <= 12) return Number(match[2]) * 100 + Number(match[1]);
+  return 0;
+}
+
+function cleanStateHeading(raw) {
+  let heading = plainParagraph(raw)
+    .replace(/(?:\s*[·|]\s*|\s+—\s+)(?:координатор|владелец|owner|coordinator|исполнитель)[^·|]*$/iu, "")
+    .replace(/\s*[·|]\s*t[a-z0-9]{2,5}\s*$/i, "")
+    .replace(/(\d{1,2}\.\d{2})([^\s\d.,:;])/g, "$1 $2")
+    .trim();
+  if (/^current state$/i.test(heading)) heading = "Status";
+  if (/^текущее состояние$/iu.test(heading)) heading = "Статус";
+  return heading.length > 44 ? `${heading.slice(0, 43).trimEnd()}…` : heading;
+}
+
+const STATE_NOISE_LINE = /^(?:owner\s*:|snapshot owner(?:\s|$)|координатор(?:\s|$)|роли(?:\s|\(|:)|universal diagnosis archived:|артефакт(?:ы)?\s*:?|данные\s*:|отчёт(?:ы)?\s*:?|см\.\s|история\s|evidence\s*:|installation evidence\s*:|receipt\s*:|source requirements and installation owner\s*:|installed backend sha-256\s*:|matching backend and panel installed(?:\s|$)|baseline\s+origin\/\S+\.?$|user\s*\d{1,2}\s*[a-zа-я]+\s*«|requirements\s+(?:в\s+description|заполнены))/iu;
+
+function cleanStateSentence(sentence) {
+  return sentence
+    .replace(/https?:\/\/[^\s/]+\/(?:[^/\s]+\/)*([^/\s]+)\/(?:-\/)?merge[-_]requests\/(\d+)\/?/gi, "$1!$2")
+    .replace(/https?:\/\/[^\s/]+\/(?:[^/\s]+\/)*([^/\s]+)\/pull\/(\d+)\/?/gi, "$1#$2")
+    .replace(/\s*\([0-9a-f]{10,64}\)/gi, "")
+    .replace(/,?\s*(?:на|от|head|master|base head|commit|digest|baseline)\s*:?\s*(?:origin\/)?[0-9a-f]{10,64}(?=$|[^\p{L}\p{N}])/giu, "")
+    .replace(/(?:^|\s)baseline\s+origin\/\S+\.?\s*/gi, " ")
+    .replace(/(?:^|\s)(?:origin\/)?[0-9a-f]{12,64}\s*\+\s*/gi, " ")
+    .replace(/(?:^|\s)(?:origin\/)?[0-9a-f]{12,64}(?=$|[^\p{L}\p{N}])/giu, "")
+    .replace(/\s+/g, " ").replace(/^[,.;:+\s]+/, "").replace(/\s+([,.;:])/g, "$1").trim();
+}
+
+function distillStateUnits(raw) {
+  const withoutCode = String(raw ?? "").replace(/^\s*(?:```|~~~)[\s\S]*?^\s*(?:```|~~~)\s*$/gm, "");
+  const units = [];
+  for (const line of withoutCode.split(/\r?\n/).map(entry => entry.trim()).filter(Boolean)) {
+    const stripped = line.replace(/^(?:[-+*]|\d+[.)])\s+/, "").trim();
+    if (!stripped || STATE_NOISE_LINE.test(stripped)) continue;
+    for (const sentence of splitSentences(plainParagraph(stripped))) {
+      if (STATE_NOISE_LINE.test(sentence)) continue;
+      const cleaned = cleanStateSentence(sentence);
+      if (cleaned && cleaned.length > 2) units.push(cleaned);
+    }
+  }
+  return units;
+}
+
+function clampSentence(text, max = 140) {
+  return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
+}
+
+const WORD_START = "(?:^|[^\\p{L}\\p{N}])";
+const STATE_BLOCKED_RE = new RegExp(`${WORD_START}(?:blocker|blockers|blocked|problem|issue|ошибк|блокер|проблем)`, "iu");
+const STATE_ACCENT_RE = new RegExp(`${WORD_START}(?:next(?:\\s|$)|decision|question|proposal|action|решени|следующ|вопрос|предложени)`, "iu");
+const STATE_HISTORY_RE = new RegExp(`${WORD_START}(?:completed|history|archive|предшествующ|выполненн|истори)`, "iu");
+
+export function summarizeCurrentState(currentText = "", row = null, excerpt = "") {
+  const cleaned = cleanObsidian(currentText);
+  if (!cleaned) return [];
+  const sections = [];
+  let fence = null, heading = "", buffer = [];
+  for (const line of cleaned.split(/\r?\n/)) {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !line.slice(marker[0].length).trim()) fence = null;
+      buffer.push(line);
+      continue;
+    }
+    const subheading = !fence && line.match(/^ {0,3}#{3,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/);
+    if (subheading) {
+      const rawBody = buffer.join("\n").trim();
+      if (rawBody || heading) sections.push({rawHeading:heading, rawBody, idx:sections.length});
+      heading = subheading[1];
+      buffer = [];
+    } else buffer.push(line);
+  }
+  const tail = buffer.join("\n").trim();
+  if (tail || heading) sections.push({rawHeading:heading, rawBody:tail, idx:sections.length});
+
+  // Plain bullet or paragraph snapshots without ### headings become individual concise bullets.
+  if (sections.length === 1 && !sections[0].rawHeading) {
+    const rawLines = sections[0].rawBody.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const bullets = rawLines.filter(line => /^(?:[-+*]|\d+[.)])\s+/.test(line));
+    if (bullets.length > 1) {
+      return bullets.map(line => distillStateUnits(line)[0]).filter(Boolean)
+        .map(text => ({heading:"", text:clampSentence(text), tone:"dim"}));
+    }
+    const units = distillStateUnits(sections[0].rawBody);
+    if (!units.length) {
+      const fallback = plainParagraph(sections[0].rawBody);
+      return fallback ? [{heading:"", text:clampSentence(fallback), tone:"dim"}] : [];
+    }
+    let combined = units[0];
+    if (combined.length < 75 && units[1] && combined.length + 1 + units[1].length <= 145) combined += ` ${units[1]}`;
+    return [{heading:"", text:clampSentence(combined), tone:"dim"}];
+  }
+
+  const excerptNorm = normalizeComparable(excerpt);
+  const items = [];
+  const taskId = row?.task ? String(row.task).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+  for (const section of sections) {
+    const rawHeading = section.rawHeading.trim();
+    if (/^(?:владелец(?:\s+и\s+запрос)?|owner(?:\s+and\s+scope)?|роли)$/iu.test(rawHeading)) continue;
+    if (taskId && new RegExp(`^${taskId}(?:\\s|\\/|$)`, "i").test(rawHeading) &&
+        /snapshot owner|requirements в description/iu.test(section.rawBody)) continue;
+    const units = distillStateUnits(section.rawBody);
+    if (!units.length) continue;
+    let summary = units[0];
+    if (summary.length < 75 && units[1] && summary.length + 1 + units[1].length <= 145) summary += ` ${units[1]}`;
+    const text = clampSentence(summary);
+    const textNorm = normalizeComparable(text);
+    if (/^(?:intended outcome|цель|goal|objective)$/iu.test(rawHeading) && excerptNorm && textNorm &&
+        (excerptNorm.includes(textNorm) || textNorm.includes(excerptNorm))) continue;
+    const cleanHead = rawHeading ? cleanStateHeading(rawHeading) : "";
+    const tone = STATE_BLOCKED_RE.test(rawHeading) ? "blocked"
+      : STATE_ACCENT_RE.test(rawHeading) ? "accent"
+      : /^(?:verified|проверено|готово|сделано)$/iu.test(rawHeading) ? "done" : "dim";
+    const priority = tone === "blocked" ? 0 : tone === "accent" ? 1
+      : STATE_HISTORY_RE.test(rawHeading) ? 4
+      : tone === "done" ? 3 : 2;
+    items.push({heading:cleanHead, text, tone, priority, dateScore:headingDateScore(rawHeading), idx:section.idx});
+  }
+  items.sort((a, b) => a.priority - b.priority || b.dateScore - a.dateScore || a.idx - b.idx);
+  return items.map(({heading, text, tone}) => ({heading, text, tone}));
 }
 
 export function taskSignals(row, liveAgents = [], liveSpaces = [], related = walk(row.children),
@@ -707,7 +960,8 @@ export class PanelModel {
       const visit = row => {
         const children = [];
         let search = [row.title, row.label, row.task, row.target, row.branch, row.project, ...(row.tags ?? []),
-          row.kind === "task" ? beforeMachineSection(row.body) : null].filter(Boolean).join(" ").toLowerCase();
+          row.kind === "task" ? beforeMachineSection(row.body) : null,
+          row.kind === "task" ? currentStatePreview(row).text : null].filter(Boolean).join(" ").toLowerCase();
         for (const child of row.children ?? []) {
           visit(child); children.push(child, ...this.related.get(child));
           search += " " + this.search.get(child);

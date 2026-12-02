@@ -1201,7 +1201,7 @@ test("navigation includes inner rows and disclosure contents, excludes ticket ch
   const {view, cx, key} = setup();
   const task = snapshot.rows[0];
   view.showDetails(task, cx);
-  assert.deepEqual(view.rows().slice(2, 11).map(row => row.type), ["disclosure", "tree", "tree", "tree", "tree", "tree", "action", "disclosure", "action"]);
+  assert.deepEqual(view.rows().slice(2, 9).map(row => row.type), ["disclosure", "tree", "tree", "disclosure", "action", "disclosure", "action"]);
   key("down");
   assert.equal(view.chosen().ticketsHeader, true);
   key("down");
@@ -1326,7 +1326,7 @@ test("every fixture task renders expanded with tickets and both disclosures open
   view.all = true;
   for (const task of snapshot.rows.filter(row => row.kind === "task")) {
     view.setExpanded(task.id, cx);
-    view.history.add(task.id); view.subtasks.add(task.id); view.ticketLists.add(task.id);
+    view.history.add(task.id); view.subtasks.add(task.id); view.ticketLists.add(task.id); view.mergedTreesOpen.add(task.id);
     const rendered = view.render(cx);
     assert.ok(byId(rendered, `task-${task.id}`));
     assert.ok(byId(rendered, `${task.id}/action/menu`));
@@ -1498,6 +1498,7 @@ test("task-owned worktree clicks only select; terminal uses the explicit worktre
 test("merged worktrees navigate on click; the button opens a shell and removal stays in the menu", async () => {
   const {view, cx, jobs, key} = setup();
   view.showDetails(snapshot.rows[0], cx);
+  click(byId(view.render(cx), `${snapshot.rows[0].id}/disclosure/merged-trees`), cx);
   const item = view.rows().find(row => row.type === "tree" && row.mr?.state === "merged");
   const args = []; view.cli = async values => {args.push(values); return "";};
   click(byId(view.render(cx), item.id), cx);
@@ -4479,8 +4480,8 @@ test("resource controls precede content, History groups closed tickets, and togg
   view.showDetails(task, cx); await jobs.shift()(cx);
   const footerId = `${task.id}/resources`, historyId = `${task.id}/disclosure/history`, artifactsId = `${task.id}/artifacts/header`;
   let root = view.render(cx);
-  assert.match(text(byId(root, footerId)), /Note.*Artifacts.*History.*⋯/);
-  assert.doesNotMatch(text(byId(root, footerId)), /Artifacts 0|History [0-9]/);
+  assert.match(text(byId(root, footerId)), /Note.*Artifacts.*1.*History.*2.*⋯/);
+  assert.doesNotMatch(text(byId(root, footerId)), /Artifacts 0/);
   assert.ok(nodes(root).indexOf(byId(root, footerId)) < nodes(root).indexOf(byId(root, `${task.id}/artifact/report.md`)));
   view.selected = historyId; key("enter");
   root = view.render(cx);
@@ -4700,4 +4701,121 @@ test("ticket context menu detaches from the clicked task and project without del
   assert.deepEqual(calls, [{args:["detach", "DEMO-1", "demo-task"], project:"other-project"}]);
   const loose = setup({props:{form:"menu", row:ticket}});
   assert.equal(loose.view.menuItems.some(item => item.id === "detach-ticket"), false);
+});
+
+test("top view tabs switch Tasks and MRs in one click with counts and attention dot, and footer scope opens project picker", async () => {
+  const {view, cx, jobs, key} = setup({data:mrSnapshot(), props:{project:"demo"}});
+  let root = view.render(cx);
+  assert.ok(byId(root, "berbr-view-tabs"));
+  assert.match(text(byId(root, "tab-tasks")), /Tasks.*1/);
+  assert.match(text(byId(root, "tab-mrs")), /MRs.*2/);
+  assert.ok(nodes(byId(root, "tab-mrs")).some(node => node.attributes.accessibility_label?.[0] === "Merge requests need attention"));
+  click(byId(root, "tab-mrs"), cx);
+  assert.equal(view.view, "mrs");
+  root = view.render(cx);
+  assert.ok(byId(root, "mr-section-needs"));
+  assert.ok(byId(root, "mr-section-review"));
+  const jumpBtn = byId(root, `${view.rows()[0].id}/task`);
+  assert.ok(jumpBtn);
+  click(jumpBtn, cx);
+  assert.equal(view.view, "tasks");
+  assert.equal(view.expanded, "task");
+
+  // Footer project scope popup
+  view.cli = async (_args, project) => JSON.stringify(scopedSnapshot(project));
+  assert.equal(byId(view.render(cx), "footer-project-scope"), undefined);
+  click(byId(view.render(cx), "project-scope"), cx);
+  root = view.render(cx);
+  assert.ok(byId(root, "footer-project-scope"));
+  click(byId(root, "scope-project-other"), cx);
+  view.didOnline = true;
+  while (jobs.length) await jobs.shift()(cx);
+  assert.deepEqual(view.scopeProjects, ["demo", "other"]);
+  key("escape");
+  assert.equal(view.scopeOpen, false);
+});
+
+test("active Herdr space shows Here badge and accent bar without colliding with keyboard selection, and list auto-scrolls", () => {
+  const first = {kind:"task", id:"first", task:"First", title:"First task"};
+  const second = {kind:"task", id:"second", task:"Second", title:"Second task"};
+  const {view, cx, key} = setup({
+    data:{rows:[first, second]},
+    liveSpaces:[{id:"space-a", name:"First", active:true}, {id:"space-b", name:"Second", active:false}],
+  });
+  view.selected = second.id;
+  const root = view.render(cx);
+  const firstRow = byId(root, "task-first");
+  const secondRow = byId(root, "task-second");
+  assert.ok(text(firstRow).includes("Here"));
+  assert.ok(nodes(firstRow).some(node => node.attributes.accessibility_label?.[0] === "Active space"));
+  assert.notEqual(firstRow.attributes.bg?.[0], "selected");
+  assert.equal(secondRow.attributes.bg?.[0], "selected");
+  assert.ok(view.scroll.calls.length > 0);
+  const beforeCalls = view.scroll.calls.length;
+  key("up");
+  view.render(cx);
+  assert.ok(view.scroll.calls.length > beforeCalls);
+});
+
+test("clean merged worktrees fold alongside active work, expand on demand or jump, and generic waiting titles deduplicate", () => {
+  const {view, cx} = setup();
+  const task = snapshot.rows[0];
+  view.setExpanded(task.id, cx);
+  let root = view.render(cx);
+  assert.match(text(byId(root, `${task.id}/disclosure/merged-trees`)), /Merged worktrees · 3/);
+  state.shared.set("berbr.jumpTarget", {project:"demo", task:task.id, row:"tree-9", kind:"tree"});
+  view.receiveJump(cx);
+  assert.ok(view.mergedTreesOpen.has(task.id));
+  assert.equal(view.selected, `${task.id}/tree/tree-9`);
+
+  // Blocked agent generic waiting title deduplication
+  const waitingTask = {id:"w", kind:"task", title:"Upload", children:[
+    {id:"wt", kind:"tree", tree:"upload-retry", children:[{id:"ag", kind:"agent", terminal:"t1"}]}]};
+  const waitingSetup = setup({data:{rows:[waitingTask]}});
+  state.agents = [{address:"t1", pane:"t1", status:"blocked", app:"claude", program:{name:"Claude Code"}, title:"Claude Code · Waiting for your answer", seq:1}];
+  const waitingRendered = waitingSetup.view.render(waitingSetup.cx);
+  assert.ok(!text(waitingRendered).includes("Waiting for your answer"));
+  assert.ok(text(waitingRendered).includes("upload-retry"));
+  assert.ok(text(waitingRendered).includes("Waiting for you"));
+});
+
+test("expanded task renders a compact 3-item Summary card instead of a raw wall of text, expands on click, and opens Note", () => {
+  const task = {
+    id:"task:ucp-3", kind:"task", task:"ucp-3", title:"Миграция тоглов на кешируемые конфиги", note:"/notes/ucp-3.md",
+    body:"Прочитай полный контекст задачи. Убедись, что новая ветка чистая.\n\n# Миграция тоглов на кешируемые конфиги\n\nЦель — перенести селекторы на кешируемые пути.",
+    current_state:[
+      "### Решение\nПереведём рекомы на platform_snapshot_index.",
+      "### Яндекс Маркет, 2 декабря · t1nw\n4/4 yamarket-base:11.0 проверены.",
+      "### VK Ozon, 1 декабря · координатор t1nw\n60/60 одинаковых ответов.",
+      "### Avito HNSW, 30 ноября\nMR ai/ucp!20177 открыт.",
+      "### Offline Feed !959\n28 селекторов перенесено.",
+    ].join("\n\n"),
+    current_state_truncated:true,
+    children:[{id:"wt-1", kind:"tree", tree:"toggles-cached-configs", cwd:"/work/toggles"}],
+  };
+  const {view, cx} = setup({data:{version:3, rows:[task]}});
+  assert.equal(byId(view.render(cx), `current-state-${task.id}`), undefined);
+  view.showDetails(task, cx);
+  let rendered = view.render(cx);
+  assert.ok(!text(rendered).includes("Прочитай полный контекст"));
+  assert.ok(text(rendered).includes("Перенести селекторы на кешируемые пути."));
+  let summary = byId(rendered, `current-state-${task.id}`);
+  assert.ok(summary);
+  assert.ok(text(summary).includes("Summary"));
+  assert.ok(text(summary).includes("All 5"));
+  assert.ok(text(summary).includes("Решение"));
+  assert.ok(text(summary).includes("Яндекс Маркет, 2 декабря"));
+  assert.ok(!text(summary).includes("Offline Feed !959"), "collapsed summary shows only top 3 items");
+  assert.ok(byId(rendered, `${task.id}/tree/wt-1`), "worktree stays immediately reachable below summary");
+  assert.deepEqual(state.reads, [], "expanding never reads note files");
+
+  click(byId(rendered, `current-state-toggle-${task.id}`), cx);
+  rendered = view.render(cx);
+  summary = byId(rendered, `current-state-${task.id}`);
+  assert.ok(text(summary).includes("Less"));
+  assert.ok(text(summary).includes("Offline Feed !959"));
+
+  click(byId(rendered, `current-state-note-${task.id}`), cx);
+  assert.equal(state.overlays.at(-1).key, "berbr-note");
+  assert.equal(state.overlays.at(-1).props.path, "/notes/ucp-3.md");
 });

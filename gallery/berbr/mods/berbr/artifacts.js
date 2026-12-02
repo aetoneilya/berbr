@@ -111,7 +111,8 @@ export function artifactItems(view, task) {
   const expanded = artifactsExpanded(view, task);
   const root = listing(view, task);
   const empty = Boolean(root?.loaded && !root.error && !root.entries.length);
-  const items = [{type:"artifacts", key:"header", task, expanded, empty, footer:true,
+  const count = root?.loaded && !root.error ? root.entries.length : 0;
+  const items = [{type:"artifacts", key:"header", task, expanded, empty, count, footer:true,
     action:cx => setArtifactsExpanded(view, task, !expanded, cx)}];
   if (!expanded) return items;
   items.push({type:"artifact-tools", key:"tools", task, expanded, empty, resource:true});

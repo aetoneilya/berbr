@@ -1,17 +1,17 @@
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex, v_flex, Input, InputState, Textarea, TextareaState, TextView } from "gpui-base";
-import { appHome, exec, focused, spaces, agents, panes, terminals, theme, run, props,
-  openOverlay, closeOverlay, notify, shared, setShared, nextCommand, hc } from "herdr";
+import { h_flex, v_flex, Input, InputState, Textarea, TextareaState, TextView, ScrollHandle } from "gpui-base";
+import { appHome, checking, exec, focused, spaces, agents, panes, terminals, theme, run, props,
+  openOverlay, closeOverlay, notify, shared, setShared, nextCommand, hc, settings } from "herdr";
 import { forgeName, changeKind, changeNumber, githubIssue, walk, sectionLabels, taskSpace, rowMenu, taskDetail, agentIdentity, agentRole,
   normalizeTicketState, ticketTitle,
   cleanCliText, isClosedTicket, newTaskArgs, freeTickets,
-  agentActivity, formatElapsed, blockedPrompt, mrPills, mrListPills, focusedTask, focusedTree, treeFocusTarget, jumpItems, matchJump, closePlan, PanelModel, treeMarks, isMergedTree, mergedPlan, backendClosePlan } from "./model.js";
-import { icon, iconButton, button, chip, sectionHeader, statusMark, kbd, pill, tag, tint, keyboardControl } from "./ui.js";
+  agentActivity, isGenericWaitingTitle, formatElapsed, blockedPrompt, mrFlags, mrPills, mrListPills, mrSectionLabels, groupMrSections, focusedTask, focusedTree, treeFocusTarget, jumpItems, matchJump, closePlan, PanelModel, treeMarks, isMergedTree, mergedPlan, backendClosePlan } from "./model.js";
+import { icon, iconButton, button, choiceButton, countBadge, chip, sectionHeader, statusMark, kbd, pill, tag, tint, keyboardControl } from "./ui.js";
 import { formView, initNote, noteKey } from "./forms.js";
 import { initArtifacts, loadArtifacts, refreshArtifacts, artifactItems, renderArtifact, setArtifactsExpanded, artifactsExpanded, openArtifactFolder } from "./artifacts.js";
 import { log, logRun, setDebug } from "./log.js";
 import {combineProjects, protectSpaceBindings, scopeSummary, ProjectLoader, spaceBindingBlocker} from "./scope.js";
-import {boardFilters} from "./filters.js";
+import {boardFilters, viewSwitcher, scopePicker} from "./filters.js";
 
 // Worktree groups and the resource strip are parted by a hairline with this much air on each side.
 const TASK_GROUP_GAP = 8;
@@ -33,6 +33,7 @@ export default class Berbr extends View {
       return data;
     }, (project, epoch) => epoch === this.scopeEpoch && (!this.data || (this.scopeProjects === null ? project === this.project : this.scopeProjects.includes(project))));
     this.filtersOpen = false; this.filtersSection = null; this.filtersTriggerHovered = false;
+    this.scopeOpen = false; this.scopeTriggerHovered = false;
     if (!this.form) try {
       const saved = JSON.parse(localStorage.getItem("berbr.projects"));
       if (Array.isArray(saved) && saved.every(name => typeof name === "string")) this.scopeProjects = [...new Set(saved)];
@@ -54,7 +55,12 @@ export default class Berbr extends View {
     if (this.form === "menu") this.menuItems = rowMenu(p.row, {spaces:spaces(), mr:p.mr, live:p.live, tree:p.tree, hasService:p.hasService, hasHistory:p.hasHistory, task:p.taskRow});
     if (this.form === "done") this.closePlan = p.plan ?? closePlan(p.row, spaces());
     if (this.form === "remove-merged") this.bulkPlan = mergedPlan(p.trees);
-    this.history = new Set(); this.subtasks = new Set(); this.ticketLists = new Set();
+    this.history = new Set(); this.subtasks = new Set(); this.ticketLists = new Set(); this.mergedTreesOpen = new Set(); this.stateExpanded = new Set();
+    this.mrCollapsed = new Set();
+    try {
+      const savedMr = JSON.parse(localStorage.getItem("berbr.mrCollapsed"));
+      if (Array.isArray(savedMr)) this.mrCollapsed = new Set(savedMr.filter(id => Object.keys(mrSectionLabels).includes(id)));
+    } catch (_) { /* Storage is optional. */ }
     try {
       const saved = JSON.parse(localStorage.getItem("berbr.expanded"));
       if (typeof saved === "string") this.expanded = saved;
@@ -75,6 +81,9 @@ export default class Berbr extends View {
     this.cwd = p.cwd ?? this.opening?.cwd ?? null;
     this.handle = cx.focus_handle();
     this.filtersFocus = cx.focus_handle();
+    this.scopeFocus = cx.focus_handle();
+    this.scroll = ScrollHandle.new();
+    this.revealed = null; this.revealedAt = -1;
     this.handle.focus();
     initArtifacts(this, cx);
     if (this.form === "note") { initNote(this, cx); return; }
@@ -133,7 +142,7 @@ export default class Berbr extends View {
     this.namingExpanded = false; this.namingDirty = false; this.settingsLoading = false;
     if (this.form === "settings") this.loadSettings(cx);
     if (!this.form) {
-      this.refresh(cx, true);
+      if (!checking()) this.refresh(cx, true);
       cx.timer.every(1000, cx => {
         this.syncFocus(cx);
         const live = this.liveState();
@@ -202,8 +211,7 @@ export default class Berbr extends View {
     this.currentFocus = next;
     if (!this.panelFocused() && ["space", "terminal"].some(key => next?.[key] !== previous?.[key])) {
       const task = focusedTask(this.data?.rows, next, spaces(), agents());
-      if (task && this.view === "tasks") this.selected = this.followedSelection = task.id;
-      // Plain overflow containers expose no programmatic scroll handle in this API.
+      if (task && this.view === "tasks") { this.pointerSelected = null; this.selected = this.followedSelection = task.id; }
     }
     cx.notify();
   }
@@ -541,16 +549,19 @@ export default class Berbr extends View {
     const small = (id, label, action) => button(t, `${item.id}/${id}`, label, action, "ghost", disabled)
       .h(24).px(6).min_w(0).max_w("100%").truncate();
     // In task details, the question text shares the agent text column:
-    // 18 inset + 6 row padding + 14 icon + 6 gap - 6 card padding - 1 border.
-    return v_flex().id(item.id).mx(8).ml(nested ? 37 : 28).mb(4).px(8).py(6).gap(4).min_w(0).rounded(8)
-      .border_1().border_color(selected ? t.accent : tint(t.blocked, "40", t.border))
-      .bg(tint(t.blocked, "10", t.raised))
+    // 18 inset + 6 row padding + 14 icon + 6 gap - 8 card padding - 1 border.
+    return v_flex().id(item.id).mx(8).ml(nested ? 35 : 28).mb(6).px(8).py(7).gap(6).min_w(0).rounded(8)
+      .border_1().border_color(selected ? t.accent : tint(t.blocked, "3c", t.border))
+      .bg(tint(t.blocked, "0e", t.raised))
       .on_click((_event, cx) => {cx.stop_propagation(); this.selected = item.id; this.handle.focus(); cx.notify();})
       .child(div().text_size(12).text_color(t.foreground).line_height(1.35).max_h(49).overflow_hidden()
         .whitespace_normal().child(entry.question ?? ""))
-      .child(h_flex().gap(2).min_w(0).flex_wrap().children(entry.choices.map(choice =>
-        small(choice.key, `${choice.key} ${choice.label.length > 30 ? choice.label.slice(0, 29) + "…" : choice.label}`,
-          cx => this.answerAgent(item, choice.key, cx)).tooltip(choice.label)))
+      .child(h_flex().gap(5).min_w(0).items_center().flex_wrap()
+        .children(entry.choices.map(choice =>
+          choiceButton(t, `${item.id}/${choice.key}`, choice.key,
+            choice.label.length > 30 ? choice.label.slice(0, 29) + "…" : choice.label,
+            cx => this.answerAgent(item, choice.key, cx), disabled).tooltip(choice.label)))
+        .when(entry.choices.length > 0, el => el.child(div().flex_1().min_w(4)))
         .child(small("reply", "Reply", cx => this.replyTo(item, cx)))
         .child(small("focus", "Go to agent", () => run("agent.focus", {terminal:item.agent.address}))))
       .when(Boolean(entry.reply), el => el.child(div().min_w(0)
@@ -596,9 +607,21 @@ export default class Berbr extends View {
     this.handle.focus(); cx.notify();
   }
 
+  mrSections() {
+    return groupMrSections(this.liveState().mrs, {
+      showCompleted:this.mrAll, query:this.filter, collapsed:this.mrCollapsed,
+    });
+  }
+
+  toggleMrSection(id, cx, expanded = this.mrCollapsed.has(id)) {
+    if (this.busy) return;
+    if (expanded) this.mrCollapsed.delete(id); else this.mrCollapsed.add(id);
+    try { localStorage.setItem("berbr.mrCollapsed", JSON.stringify([...this.mrCollapsed])); } catch (_) { /* Storage is optional. */ }
+    cx.notify();
+  }
+
   mrRows() {
-    const query = this.filter.trim().toLowerCase();
-    return this.liveState().mrs.filter(mr => (this.mrAll || !mr.completed) && (!query || mr.searchText.includes(query)));
+    return this.mrSections().flatMap(section => section.expanded ? section.rows : []);
   }
 
   toggleCompleted(cx) {
@@ -668,7 +691,7 @@ export default class Berbr extends View {
 
   receiveJump(cx) {
     const target = shared("berbr.jumpTarget");
-    if (!target || (target.project !== this.project && !this.scopeProjects?.includes(target.project)) || !this.data) return;
+    if (!target || (target.project !== this.project && target.project !== this.data?.project && !this.scopeProjects?.includes(target.project)) || !this.data) return;
     setShared("berbr.jumpTarget", null);
     const flat = walk(this.data.rows);
     const parent = flat.find(row => row.id === (target.task ?? target.parent ?? target.row));
@@ -687,6 +710,8 @@ export default class Berbr extends View {
             detail.history.some(item => item.tickets.includes(ticket.target))))) {
         this.history.add(parent.id); setArtifactsExpanded(this, parent, false, cx, {remember:false});
       }
+      if (this.foldedMergedTrees(detail).some(tree => tree.row.id === target.row || tree.mr?.id === target.row))
+        this.mergedTreesOpen.add(parent.id);
     }
     this.setExpanded(parent.id, cx);
     const subtask = parent.kind === "task" && this.liveState().detail(parent).subtasks
@@ -698,6 +723,7 @@ export default class Berbr extends View {
       ?? details.find(item => item.tickets?.includes(flat.find(row => row.id === target.row)?.target))
       ?? (target.kind === "ticket" ? details.find(item => item.ticketsHeader) : null)
       ?? details.find(item => item.row?.id === subtask?.id);
+    this.pointerSelected = null;
     this.selected = target.row === parent.id ? parent.id : item?.id ?? parent.id;
     this.handle.focus(); cx.notify();
   }
@@ -1233,6 +1259,9 @@ export default class Berbr extends View {
     if (this.filtersOpen && event.key === "escape") {
       this.filtersOpen = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); return;
     }
+    if (this.scopeOpen && event.key === "escape") {
+      this.scopeOpen = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); return;
+    }
     if (this.form === "new" && event.key === "enter" && event.modifiers?.platform) {
       this.submitNew(cx); cx.stop_propagation(); return;
     }
@@ -1328,8 +1357,8 @@ export default class Berbr extends View {
     const signal = this.signal(row);
     const selected = this.panelFocused() && row.id === this.selected;
     const expanded = row.id === this.expanded;
-    // An expanded task is already framed by its card; only keyboard selection fills its header.
-    const active = selected || (signal.liveSpace?.active && !expanded);
+    // Keyboard selection and active Herdr space stay visually distinct so two rows never share one cursor fill.
+    const hereSpace = Boolean(signal.liveSpace?.active && !expanded);
     const hints = h_flex().overflow_hidden().gap(6).items_center().min_w(0).text_size(11);
     let hinted = 0;
     const hint = element => { hinted++; hints.child(element); };
@@ -1360,16 +1389,23 @@ export default class Berbr extends View {
       .child(`${signal.trees.length} ${signal.trees.length === 1 ? "worktree" : "worktrees"}`));
     const revealed = expanded || this.hovered === row.id || selected;
     const secondLine = !expanded && hinted > 0;
-    return h_flex().id(`task-${row.id}`).min_h(secondLine ? 46 : 32).px(8).py(7).gap(10)
-      .items_start().rounded(8).when(active, el => el.bg(t.selected)).cursor_pointer()
+    return h_flex().relative().id(`task-${row.id}`).min_h(secondLine ? 46 : 34).px(8).py(7).gap(10)
+      .items_start()
+      .when(!expanded, el => el.rounded(8))
+      .when(expanded, el => el.rounded_t(9).rounded_b(0).bg(tint(t.raised, "52", t.surface)).border_b_1().border_color(tint(t.border, "88", t.border)))
+      .when(selected, el => el.bg(t.selected))
+      .when(!selected && hereSpace, el => el.bg(tint(t.accent, "0f", t.hover)))
+      .cursor_pointer()
       .opacity(this.busy ? 0.4 : 1)
-      .hover(el => el.bg(active ? t.selected : t.hover))
+      .hover(el => el.bg(selected ? t.selected : t.hover))
       .on_hover((hovered, cx) => this.hoverRow(row.id, hovered, cx))
       .on_click((_event, cx) => this.taskClick(row, cx))
       .on_mouse_down("right", (_event, cx) => {
         this.openRowMenu(row, cx); cx.stop_propagation();
       })
       .child(div().pt(1).child(statusMark(t, signal.status)))
+      .when(hereSpace, el => el.child(div().absolute().left(2).top(6).bottom(6).w(2).rounded(1).bg(t.accent)
+        .tooltip("Active space").accessibility_label("Active space")))
       .child(v_flex().flex_1().min_w(0).gap(3)
         .child(h_flex().gap(6).items_center().when(expanded, el => el.items_start()).min_w(0)
           .when(this.scopeProjects?.length > 1 && Boolean(row.project), el => el.child(div().max_w("30%").min_w(0).truncate()
@@ -1378,6 +1414,8 @@ export default class Berbr extends View {
             .when(Boolean(row.done), el => el.text_color(t.muted))
             .when(expanded, el => el.whitespace_normal()).when(!expanded, el => el.truncate())
             .child(row.title ?? row.label ?? row.task ?? "Untitled task"))
+          .when(hereSpace, el => el.child(div().flex_none().px(5).py(0.5).rounded(4)
+            .bg(tint(t.accent, "1c", t.raised)).text_size(10.5).font_medium().text_color(t.accent).child("Here")))
           .when(Boolean(signal.liveSpace), el => el.child(div().flex_none().opacity(revealed ? 1 : 0).transition("opacity", 120)
             .child(iconButton(t, `task-space-${row.id}`, "monitor", "Go to space",
               () => run("space.select", {id:signal.liveSpace.id}), {size:20, disabled:this.busy})))))
@@ -1385,6 +1423,18 @@ export default class Berbr extends View {
       .child(div().w(22).flex_none().opacity(revealed ? 1 : 0).transition("opacity", 120).child(iconButton(t, `details-${row.id}`,
         expanded ? "chevron-down" : "chevron-right", expanded ? "Collapse task" : "Expand task",
         cx => this.taskClick(row, cx), {size:22, disabled:this.busy})));
+  }
+
+  isCleanMergedTree(tree) {
+    const marks = treeMarks(tree.row);
+    return (isMergedTree(tree.row) || ["merged", "closed"].includes(tree.mr?.state?.toLowerCase())) &&
+      !this.agentGroups(tree.agents, tree.row).primary.length &&
+      !marks.changes && !marks.unpushed;
+  }
+
+  foldedMergedTrees(detail) {
+    const active = detail.trees.filter(tree => !this.isCleanMergedTree(tree));
+    return active.length > 0 ? detail.trees.filter(tree => this.isCleanMergedTree(tree)) : [];
   }
 
   detailItems(task, detail = this.liveState().detail(task)) {
@@ -1401,10 +1451,25 @@ export default class Berbr extends View {
       if (this.ticketLists.has(task.id)) this.ticketLists.delete(task.id); else this.ticketLists.add(task.id);
       cx.notify();
     });
-    for (const [index, tree] of detail.trees.entries()) {
+    const foldedMerged = this.foldedMergedTrees(detail);
+    const immediateTrees = foldedMerged.length > 0 ? detail.trees.filter(tree => !foldedMerged.includes(tree)) : detail.trees;
+    for (const [index, tree] of immediateTrees.entries()) {
       const groups = this.agentGroups(tree.agents, tree.row);
       add("tree", tree.row.id, {...tree, groupStart:index > 0 || tickets.length > 0, afterTickets:index === 0 && tickets.length > 0, hasAgents:groups.primary.length > 0}, (cx, id) => this.navigateTree(tree.row, cx, id));
       this.addTreeAgents(add, tree.row, tree.agents);
+    }
+    if (foldedMerged.length > 0) {
+      const mergedOpen = this.mergedTreesOpen.has(task.id);
+      add("disclosure", "merged-trees", {
+        label:`Merged worktrees · ${foldedMerged.length}`, mergedHeader:true, expanded:mergedOpen,
+        groupStart:immediateTrees.length > 0 || tickets.length > 0, afterTickets:immediateTrees.length === 0 && tickets.length > 0,
+      }, cx => {
+        if (this.mergedTreesOpen.has(task.id)) this.mergedTreesOpen.delete(task.id); else this.mergedTreesOpen.add(task.id);
+        cx.notify();
+      });
+      if (mergedOpen) for (const tree of foldedMerged) {
+        add("tree", tree.row.id, {...tree, groupStart:false, hasAgents:false}, (cx, id) => this.navigateTree(tree.row, cx, id));
+      }
     }
     const mainAgents = this.agentGroups(detail.mainAgents).primary;
     if (mainAgents.length) {
@@ -1426,8 +1491,9 @@ export default class Berbr extends View {
     const artifacts = artifactItems(this, task);
     for (const {type, key, action, ...values} of artifacts.filter(item => item.footer)) add(type, key, values, action);
     const closedTickets = this.standaloneTickets(detail, true);
-    if (detail.history.length || closedTickets.length) add("disclosure", "history", {
-      label:"History", footer:true, expanded:this.history.has(task.id),
+    const historyCount = detail.history.length + closedTickets.length;
+    if (historyCount > 0) add("disclosure", "history", {
+      label:"History", footer:true, count:historyCount, expanded:this.history.has(task.id),
     }, cx => {
       if (this.history.has(task.id)) this.history.delete(task.id);
       else { this.history.add(task.id); setArtifactsExpanded(this, task, false, cx, {remember:false}); }
@@ -1505,7 +1571,7 @@ export default class Berbr extends View {
   }
 
   innerRow(t, item) {
-    const selected = this.panelFocused() && item.id === this.selected && !((item.footer || item.ticketsHeader) && this.pointerSelected === item.id);
+    const selected = this.panelFocused() && item.id === this.selected && !((item.footer || item.ticketsHeader || item.mergedHeader) && this.pointerSelected === item.id);
     const pending = this.busy && this.busyAction === item.id;
     const focus = focused();
     const here = item.type === "agent" ? Boolean(focus?.terminal &&
@@ -1516,10 +1582,10 @@ export default class Berbr extends View {
       .when(selected, el => el.bg(t.selected)).hover(el => el.bg(selected ? t.selected : t.hover))
       .when(here, el => el.child(div().absolute().left(0).top(5).bottom(5).w(2).rounded(1).bg(t.accent)
         .tooltip("You are here").accessibility_label("You are here")))
-      .opacity(this.busy && !pending && ![`${item.id}/shell`, `${item.id}/mr`, `${item.id}/ticket`].includes(this.busyAction) ? 0.4 : 1)
+      .opacity(this.busy && !pending && ![`${item.id}/shell`, `${item.id}/new-agent`, `${item.id}/mr`, `${item.id}/ticket`].includes(this.busyAction) ? 0.4 : 1)
       .when(Boolean(item.action), el => el.cursor_pointer()
         .on_hover((hovered, cx) => this.hoverRow(item.id, hovered, cx))
-        .on_click((_event, cx) => { cx.stop_propagation(); this.pointerSelected = item.footer || item.ticketsHeader ? item.id : null; this.taskClick(item, cx); }))
+        .on_click((_event, cx) => { cx.stop_propagation(); this.pointerSelected = item.footer || item.ticketsHeader || item.mergedHeader ? item.id : null; this.taskClick(item, cx); }))
       .when(Boolean(this.menuTarget(item)), el => el.on_mouse_down("right", (_event, cx) => {
         this.openRowMenu(item, cx); cx.stop_propagation();
       }));
@@ -1560,9 +1626,14 @@ export default class Berbr extends View {
     const treeName = item.tree?.tree ?? item.tree?.label;
     const activity = status === "working" ? this.activity(item.live, treeName) : null;
     const savedLabel = shared("berbr.agentLabels")?.[agentIdentity(item.row, item.tree)]?.label;
-    const title = activity ? activity.text : agentActivity(item.live?.title?.trim() || savedLabel || item.row.label || "Agent", null, treeName);
     const saved = shared("berbr.agentLabels")?.[agentIdentity(item.row, item.tree)];
     const program = item.live?.program ?? saved?.program;
+    const rawTitle = activity ? activity.text
+      : agentActivity(item.live?.title?.trim() || savedLabel || item.row.label || "Agent", item.live?.app ?? program?.name, treeName)
+        || item.row.label || "Agent";
+    // Avoid echoing "Waiting for your answer" beside "Waiting for you" on the same blocked line.
+    const title = status === "blocked" && isGenericWaitingTitle(rawTitle)
+      ? (treeName || (item.row.label && !isGenericWaitingTitle(item.row.label) ? item.row.label : "Agent")) : rawTitle;
     const mark = program?.icon
       ? program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)
       : icon("terminal", 14).text_color(t.dim);
@@ -1705,12 +1776,13 @@ export default class Berbr extends View {
         const menu = item.label === "Task actions", note = item.type === "action" && !menu;
         const label = menu ? "⋯" : item.type === "artifacts" ? "Artifacts" : item.label;
         const glyph = menu ? null : note ? "file-text" : item.type === "artifacts" ? "folder" : "clock";
-        const control = this.innerRow(t, item).h(28).px(8).gap(6).text_size(12).text_color(t.muted).flex_none()
+        const control = this.innerRow(t, item).h(28).px(6).gap(4.5).text_size(12).text_color(t.muted).flex_none()
           .accessibility_label(menu ? "Task actions" : note ? "Open note" : `${label}, ${item.expanded ? "expanded" : "collapsed"}`)
           .tooltip(menu ? "Task actions" : note ? "Open note" : `${item.expanded ? "Collapse" : "Expand"} ${label.toLowerCase()}`)
           .when(item.expanded, el => el.bg(this.panelFocused() && this.selected === item.id && this.pointerSelected !== item.id ? t.selected : t.raised).text_color(t.foreground))
           .when(Boolean(glyph), el => el.child(icon(glyph, 12).text_color(t.dim)))
           .child(label)
+          .when(Boolean(item.count > 0), el => el.child(countBadge(t, item.count, {active:Boolean(item.expanded)})))
           .when(note, el => el.child(div().text_color(t.dim).child("↗")))
           .when(!note && !menu, el => el.child(icon(item.expanded ? "chevron-down" : "chevron-right", 11).text_color(t.dim)));
         return menu ? h_flex().flex_1().justify_end().child(control) : control;
@@ -1737,11 +1809,14 @@ export default class Berbr extends View {
     }
     const detail = this.liveState().detail(task);
     const items = this.detailItems(task, detail);
-    const body = v_flex().px(10).pb(8).min_w(0);
-    if (detail.excerpt) body.child(div().pb(6).child(div().pl(24).pr(6).max_h(32).overflow_hidden().line_height(1.35)
-      .whitespace_normal().text_size(12).text_color(t.muted)
-      .tooltip("Task preview · open Note for the full text")
-      .child(this.clampExcerpt(detail.excerpt))));
+    const body = v_flex().px(10).pt(6).pb(8).min_w(0);
+    if (detail.excerpt) body.child(div().relative().pb(6)
+      .child(div().absolute().left(11).top(2).bottom(8).w(2).rounded(1).bg(t.border))
+      .child(div().pl(24).pr(6).max_h(32).overflow_hidden().line_height(1.35)
+        .whitespace_normal().text_size(12).text_color(t.muted)
+        .tooltip("Task preview · open Note for the full text")
+        .child(this.clampExcerpt(detail.excerpt))));
+    if (detail.stateItems?.length) body.child(this.stateSummaryCard(t, task, detail));
     body.children(items.filter(item => item.type !== "action" && !item.footer && !item.resource).map(item => v_flex().child(this.detailRow(t, item))
         .when(item.ticketsHeader && item.expanded, el => el.child(div().px(6).pb(4).child(this.ticketsLine(t, task, detail))))
         .when(item.type === "agent" && item.live?.status === "blocked", el => {
@@ -1760,19 +1835,100 @@ export default class Berbr extends View {
 
   /** Two lines of the excerpt for the panel's width: an explicit ellipsis instead of a clipped third line. */
   clampExcerpt(text) {
-    // 68px of card and column insets; about 6.9px per 12px character, Cyrillic included.
-    const limit = Math.max(40, 2 * Math.floor(((this.panelWidth ?? 420) - 68) / 6.9) - 6);
-    return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
+    const limit = Math.max(40, 2 * Math.floor(((this.panelWidth ?? 420) - 68) / 6.3) - 4);
+    if (text.length <= limit) return text;
+    const head = text.slice(0, limit - 1).trimEnd();
+    const space = head.lastIndexOf(" ");
+    const wordSafe = space >= head.length - 12 && space >= 24 ? head.slice(0, space).replace(/[,:;—–-]+$/, "") : head;
+    return `${wordSafe}…`;
+  }
+
+  clampStateLine(text, lines = 2) {
+    const perLine = Math.max(26, Math.floor(((this.panelWidth ?? 420) - 92) / 6.3));
+    const limit = lines * perLine - 4;
+    if (text.length <= limit) return text;
+    const head = text.slice(0, limit - 1).trimEnd();
+    const space = head.lastIndexOf(" ");
+    const wordSafe = space >= head.length - 12 && space >= 20 ? head.slice(0, space).replace(/[,:;—–-]+$/, "") : head;
+    return `${wordSafe}…`;
+  }
+
+  stateSummaryCard(t, task, detail) {
+    const items = detail.stateItems ?? [];
+    const hasMore = items.length > 3;
+    const expanded = hasMore && this.stateExpanded.has(task.id);
+    const shown = expanded ? items : items.slice(0, 3);
+    const toggle = cx => {
+      if (this.stateExpanded.has(task.id)) this.stateExpanded.delete(task.id);
+      else this.stateExpanded.add(task.id);
+      cx.notify();
+    };
+    const header = h_flex().min_w(0).gap(6).items_center();
+    if (hasMore) {
+      header.child(keyboardControl(h_flex().id(`current-state-toggle-${task.id}`), toggle, this.busy)
+        .flex_1().min_w(0).gap(6).items_center().cursor_pointer()
+        .tooltip(expanded ? "Collapse state summary" : `Show all ${items.length} state items`)
+        .accessibility_label(expanded ? "Collapse state summary" : `Show all ${items.length} state items`)
+        .hover(el => el.text_color(t.foreground))
+        .on_click((_event, cx) => { cx.stop_propagation(); if (!this.busy) toggle(cx); })
+        .child(div().flex_1().min_w(0).text_size(11).font_medium().text_color(t.muted).child("Summary"))
+        .child(h_flex().flex_none().gap(3).items_center().text_size(11).text_color(t.dim)
+          .child(expanded ? "Less" : `All ${items.length}`)
+          .child(icon(expanded ? "chevron-down" : "chevron-right", 10).text_color(t.dim))));
+    } else {
+      header.child(div().flex_1().min_w(0).text_size(11).font_medium().text_color(t.dim)
+        .tooltip("Summary of Current state · open Note for full text").child("Summary"));
+    }
+    if ((expanded || detail.currentStateTruncated) && task.note) {
+      header.child(keyboardControl(h_flex().id(`current-state-note-${task.id}`), () => this.openNote(task), this.busy)
+        .flex_none().gap(2).items_center().cursor_pointer().text_size(11).text_color(t.muted)
+        .tooltip(detail.currentStateTruncated ? "Current state preview · open Note for the full text" : "Open full task note")
+        .accessibility_label("Open full task note")
+        .hover(el => el.text_color(t.foreground).underline())
+        .on_click((_event, cx) => { cx.stop_propagation(); if (!this.busy) this.openNote(task); })
+        .child("Note").child(div().text_color(t.dim).child("↗")));
+    }
+    return v_flex().id(`current-state-${task.id}`).ml(18).mr(4).mb(6).px(10).py(7).gap(5)
+      .rounded(7).bg(tint(t.raised, "70", t.background)).border_1().border_color(tint(t.border, "99", t.border))
+      .child(header)
+      .children(shown.map(item => {
+        const dotColor = item.tone === "blocked" ? t.blocked : item.tone === "accent" ? t.accent
+          : item.tone === "done" ? t.done : t.dim;
+        const headColor = item.tone === "blocked" ? t.blocked : t.foreground;
+        const tip = item.heading ? `${item.heading} — ${item.text}` : item.text;
+        const row = h_flex().min_w(0).gap(6).items_start().tooltip(tip)
+          .child(div().flex_none().mt(6).size(4).rounded_full().bg(dotColor));
+        if (expanded) {
+          return row.child(v_flex().flex_1().min_w(0).gap(1)
+            .when(Boolean(item.heading), el => el.child(div().min_w(0).truncate().text_size(11.5).font_medium()
+              .text_color(headColor).child(item.heading)))
+            .child(div().min_w(0).max_h(31).overflow_hidden().line_height(1.32).whitespace_normal()
+              .text_size(11.5).text_color(t.muted).child(this.clampStateLine(item.text, 2))));
+        }
+        if (item.heading && item.heading.length <= 18) {
+          return row.child(h_flex().flex_1().min_w(0).gap(5).items_center()
+            .child(div().flex_none().text_size(11.5).font_medium().text_color(headColor).child(item.heading))
+            .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(item.text)));
+        }
+        if (item.heading) {
+          return row.child(v_flex().flex_1().min_w(0).gap(0.5)
+            .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(headColor).child(item.heading))
+            .child(div().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(item.text)));
+        }
+        return row.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(item.text));
+      }));
   }
 
   actionRows(t, items) {
-    const actions = h_flex().min_h(28).flex_none().gap(2).items_center().min_w(0).flex_wrap();
+    const actions = h_flex().min_h(28).flex_none().px(6).pt(2).gap(4).items_center().min_w(0).flex_wrap();
     for (const item of items.filter(item => item.type === "action")) {
       if (item.close) actions.child(div().flex_1());
       const pending = this.busy && this.busyAction === item.id;
       actions.child(this.innerRow(t, item).text_size(12).text_color(item.accent ? t.accent : t.muted)
+        .when(Boolean(item.accent), el => el.px(10).font_medium().bg(tint(t.accent, "16", t.raised))
+          .border_1().border_color(tint(t.accent, "3d", t.border)))
         .justify_center().accessibility_label(item.label)
-        .hover(el => el.bg(t.hover).text_color(item.close ? t.blocked : t.foreground))
+        .hover(el => item.accent ? el.bg(tint(t.accent, "26", t.hover)).text_color(t.accent) : el.bg(t.hover).text_color(item.close ? t.blocked : t.foreground))
         .when(item.link, el => el.tooltip(item.label).hover(el => el.text_color(t.foreground).underline()))
         .child(div().when(pending, el => el.invisible()).child(item.label))
         .when(pending, el => el.child(h_flex().absolute().inset_0().items_center().justify_center()
@@ -1782,7 +1938,7 @@ export default class Berbr extends View {
   }
 
   expandedBlock(t, header, body, active = false) {
-    return v_flex().my(6).flex_none().min_w(0).rounded(10).border_1()
+    return v_flex().my(6).flex_none().min_w(0).rounded(10).border_1().shadow_sm()
       .border_color(active ? tint(t.accent, "66", t.border) : t.border).bg(t.background)
       .child(header).child(body);
   }
@@ -1840,9 +1996,32 @@ export default class Berbr extends View {
   mrListRow(t, row) {
     const selected = this.panelFocused() && this.selected === row.id;
     const pending = this.busy && this.busyAction === row.id;
-    const context = [this.scopeProjects?.length > 1 ? row.project : null, row.repository,
-      ...row.tasks.map(task => task.title ?? task.label ?? task.task)];
-    if (!row.tasks.length && row.task) context.push(row.task);
+    const flags = mrFlags(row);
+    const iidMatch = (row.label ?? "").match(/^\s*([!#]\d+)\s*(.*)$/);
+    const iid = iidMatch ? iidMatch[1] : null;
+    const cleanTitle = (iidMatch ? iidMatch[2] : (row.label ?? row.title ?? "MR")) || "MR";
+    const normTitle = cleanTitle.trim().toLowerCase();
+    const distinctTasks = row.tasks.filter(task => {
+      const name = String(task.title ?? task.label ?? task.task ?? "").trim().toLowerCase();
+      return name && name !== normTitle;
+    });
+    const context = [
+      this.scopeProjects?.length > 1 ? row.project : null,
+      row.repository,
+      row.tasks.length && !distinctTasks.length && row.branch ? row.branch : null,
+      ...distinctTasks.map(task => task.title ?? task.label ?? task.task),
+    ];
+    if (!row.tasks.length && row.task && row.task.trim().toLowerCase() !== normTitle) context.push(row.task);
+    const primaryTask = row.tasks[0] ?? null;
+    const spinningCi = !row.completed && flags.ci === "running" && row.ci_freshness !== "Cached";
+    const glyphName = pending || spinningCi ? "spinner"
+      : row.completed ? "check"
+      : flags.ready && !flags.needsYou ? "circle-check" : "git-compare";
+    const glyphTone = row.completed || flags.draft ? t.dim
+      : flags.needsYou ? t.blocked
+      : flags.ready ? t.accent
+      : spinningCi ? t.working : t.muted;
+    const monoFont = settings()?.font_family;
     return v_flex().id(row.id).flex_none().min_w(0).px(8).py(8).gap(5).rounded(8)
       .when(selected, el => el.bg(t.selected)).hover(el => el.bg(selected ? t.selected : t.hover))
       .cursor_pointer().opacity(this.busy ? 0.4 : 1)
@@ -1851,12 +2030,30 @@ export default class Berbr extends View {
       .on_click((_event, cx) => this.taskClick(row, cx))
       .on_mouse_down("right", (_event, cx) => {cx.stop_propagation(); this.openRowMenu(row, cx);})
       .child(h_flex().min_w(0).gap(6).items_center()
-        .child(icon(pending ? "spinner" : "git-compare", 13).text_color(t.dim).when(pending, el => el.spin(900)))
+        .child(icon(glyphName, 13).text_color(glyphTone).when(pending || spinningCi, el => el.spin(900)))
+        .when(Boolean(iid), el => el.child(div().flex_none().text_size(12).text_color(row.completed ? t.dim : t.muted)
+          .when(Boolean(monoFont), m => m.font_family(monoFont)).child(iid)))
         .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(row.completed ? t.dim : t.foreground)
-          .child(row.label ?? row.title ?? "MR")))
-      .when(context.some(Boolean), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim)
-        .tooltip(context.filter(Boolean).join(" · ")).child(context.filter(Boolean).join(" · "))))
-      .child(h_flex().min_w(0).gap(12).flex_wrap().children(mrListPills(row).map(spec => pill(t, spec))));
+          .child(cleanTitle)))
+      .when(context.some(Boolean) || Boolean(primaryTask), el => el.child(h_flex().pl(19).min_w(0).gap(6).items_center()
+        .when(context.some(Boolean), s => s.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .tooltip(context.filter(Boolean).join(" · ")).child(context.filter(Boolean).join(" · "))))
+        .when(Boolean(primaryTask), s => s.child(keyboardControl(h_flex().id(`${row.id}/task`), cx => {
+          setShared("berbr.jumpTarget", {project:primaryTask.project ?? row.project ?? this.project ?? this.data?.project, task:primaryTask.id, row:row.id, kind:"mr"});
+          this.receiveJump(cx);
+        }, this.busy).flex_none().h(18).px(5).gap(3).items_center().rounded(4)
+          .bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.muted).cursor_pointer()
+          .tooltip(`Go to task “${primaryTask.title ?? primaryTask.label ?? primaryTask.task}”`)
+          .accessibility_label(`Go to task ${primaryTask.title ?? primaryTask.label ?? primaryTask.task}`)
+          .hover(b => b.bg(t.hover).text_color(t.foreground))
+          .on_click((_event, cx) => {
+            cx.stop_propagation();
+            if (this.busy) return;
+            setShared("berbr.jumpTarget", {project:primaryTask.project ?? row.project ?? this.project ?? this.data?.project, task:primaryTask.id, row:row.id, kind:"mr"});
+            this.receiveJump(cx);
+          })
+          .child("↳ Task")))))
+      .child(h_flex().pl(19).min_w(0).gap(12).flex_wrap().children(mrListPills(row).map(spec => pill(t, spec))));
   }
 
   banner(t, id, message, dismiss, prefix = "") {
@@ -1914,20 +2111,33 @@ export default class Berbr extends View {
           !walk(this.data?.rows).some(row => row.kind === "task" && row.id === this.selected)))
       this.selected = rows.find(row => row.id === this.expanded)?.id ?? rows[0]?.id ?? null;
     const allSections = this.liveState().sections;
-    const done = allSections.find(section => section.id === "done").rows.length;
     const open = allSections.filter(section => ["needs", "running", "progress", "todo"].includes(section.id))
       .reduce((count, section) => count + section.rows.filter(row => row.kind === "task").length, 0);
+    const allOpenMrs = this.liveState().mrs.filter(mr => !mr.completed);
+    const openMrCount = allOpenMrs.length;
+    const mrAttention = allOpenMrs.some(mr => mrFlags(mr).needsYou);
     const disabled = this.loading || this.busy;
-    const list = v_flex().id(mrView ? "berbr-mrs" : "berbr-tasks").flex_1().min_h(0).overflow_y_scrollbar().px(6).py(4);
+    const list = v_flex().id(mrView ? "berbr-mrs" : "berbr-tasks").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).px(6).py(4);
+    let childCount = 0, selectedAt = -1;
+    const pushItem = (element, matchesSelection = false) => {
+      if (matchesSelection) selectedAt = childCount;
+      childCount++;
+      list.child(element);
+    };
     if (!this.data && this.loading) {
       for (let index = 0; index < 5; index++) list.child(v_flex().h(44).flex_none().px(8).py(6).gap(6)
         .loop("opacity", {from:0.4, to:1, period:1200})
         .child(div().h(10).w("60%").rounded(4).bg(t.raised))
         .child(div().h(8).w("35%").rounded(4).bg(t.raised)));
     } else if (mrView) {
-      if (this.data && !rows.length) list.child(div().p(16).text_size(12).text_color(t.dim)
+      const mrGroups = this.mrSections();
+      if (this.data && !mrGroups.length) list.child(div().p(16).text_size(12).text_color(t.dim)
         .child(this.scopeProjects?.length === 0 ? "Select projects in Filters" : this.filter.trim() ? `Nothing matches “${this.filter.trim()}”` : this.mrAll ? "No MRs available" : "No open MRs"));
-      list.children(rows.map(row => this.mrListRow(t, row)));
+      for (const group of mrGroups) {
+        pushItem(sectionHeader(t, group.id, group.label, group.rows.length, group.expanded,
+          cx => this.toggleMrSection(group.id, cx), {prefix:"mr-section"}));
+        if (group.expanded) for (const row of group.rows) pushItem(this.mrListRow(t, row), this.selected === row.id);
+      }
     } else {
       if (this.filter.trim() && !sections.length) list.child(div().p(16).text_size(12).text_color(t.dim)
         .child(`Nothing matches “${this.filter.trim()}”`));
@@ -1935,51 +2145,58 @@ export default class Berbr extends View {
         .child(div().text_size(13).text_color(t.muted).child(this.scopeProjects?.length === 0 ? "Select projects in Filters" : "No open tasks"))
         .child(button(t, "empty-new", "New task", () => this.formOverlay("new"))));
       for (const section of sections) {
+        const headerId = `section-${section.id}`;
         const header = sectionHeader(t, section.id, section.label, section.rows.length, section.expanded,
-          cx => this.toggleSection(section.id, cx), {selected:panelFocused && this.selected === `section-${section.id}`});
+          cx => this.toggleSection(section.id, cx), {selected:panelFocused && this.selected === headerId});
         if (section.id === "cleanup" && this.liveState().mergedTrees.length && (this.scopeProjects === null || this.scopeProjects.length === 1))
           header.child(button(t, "remove-merged", "Remove merged", () => this.formOverlay("remove-merged", {
             trees:this.liveState().trees, project:this.scopeProjects?.[0] ?? this.project,
           }), "ghost", disabled));
-        list.child(header);
-        if (section.expanded) for (const row of section.rows) list.child(row.kind === "task"
-          ? this.taskBlock(t, row) : this.looseBlock(t, row, section.id));
+        pushItem(header, this.selected === headerId);
+        if (section.expanded) for (const row of section.rows) {
+          const ownsSelection = this.selected === row.id || Boolean(this.selected?.startsWith(`${row.id}/`));
+          pushItem(row.kind === "task" ? this.taskBlock(t, row) : this.looseBlock(t, row, section.id), ownsSelection);
+        }
       }
+    }
+    if (this.selected && this.pointerSelected !== this.selected && (this.selected !== this.revealed || selectedAt !== this.revealedAt)) {
+      this.revealed = this.selected;
+      this.revealedAt = selectedAt;
+      if (selectedAt >= 0) this.scroll.scroll_to_item(selectedAt);
     }
     return v_flex().id("berbr").track_focus(this.handle).on_key_down((event, cx) => this.key(event, cx))
       .on_size_change((size, cx) => {
         if (Math.abs((this.panelWidth ?? 0) - size.width) >= 8) { this.panelWidth = size.width; cx.notify(); }
       })
       .size_full().min_h(0).min_w(0).bg(t.surface).text_color(t.foreground)
-      .child(h_flex().id("berbr-search-toolbar").flex_none().px(10).pt(10).pb(4).gap(6).items_center()
-        .child(h_flex().h(32).flex_1().min_w(0).px(10).gap(8).items_center()
-        .rounded(8).bg(t.raised).border_1().border_color(this.searchFocused ? t.accent : t.raised)
-        .child(icon("search").text_color(t.dim))
-        .child(Input.new(this.searchInput()).flex_1().min_w(0).h(30).border_0().bg(t.raised)
-          .text_color(t.foreground).text_size(13))
-        .when(!this.filter, el => el.child(kbd(t, "/")))
-        .when(Boolean(this.filter), el => el.child(iconButton(t, "clear-search", "x", "Clear filter", cx => {
-          this.clearSearch(); cx.notify();
-        }, {size:22}))))
-        .child(boardFilters(this, t)))
+      .child(v_flex().id("berbr-search-toolbar").flex_none().px(10).pt(10).pb(6).gap(7)
+        .child(h_flex().gap(6).items_center()
+          .child(viewSwitcher(this, t, {openTasks:open, openMrs:openMrCount, mrAttention, hasData:Boolean(this.data)}))
+          .child(boardFilters(this, t)))
+        .child(h_flex().h(32).w_full().min_w(0).px(10).gap(8).items_center()
+          .rounded(8).bg(t.raised).border_1().border_color(this.searchFocused ? t.accent : t.raised)
+          .child(icon("search").text_color(t.dim))
+          .child(Input.new(this.searchInput()).flex_1().min_w(0).h(30).border_0().bg(t.raised)
+            .text_color(t.foreground).text_size(13))
+          .when(!this.filter, el => el.child(kbd(t, "/")))
+          .when(Boolean(this.filter), el => el.child(iconButton(t, "clear-search", "x", "Clear filter", cx => {
+            this.clearSearch(); cx.notify();
+          }, {size:22})))))
       .when(Boolean(this.error), el => el.child(this.banner(t, "dismiss-error", this.error, cx => {this.error = null; cx.notify();})))
       .when(Boolean(this.data?.warnings?.length), el => el.child(this.banner(t, "warnings", this.data.warnings.join("\n"), null,
         `${this.data.warnings.length} ${this.data.warnings.length === 1 ? "warning" : "warnings"} · `)))
       .child(list)
-      .child(h_flex().id("berbr-footer").h(44).flex_none().pl(14).pr(10).gap(4).items_center().border_t_1().border_color(t.border)
-        .child(div().id("project-scope").flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
-          .tooltip((this.scopeProjects ?? [this.project]).filter(Boolean).join(", "))
-          .child(scopeSummary(this.scopeProjects, this.data?.projects ?? [], this.project)))
+      .child(h_flex().id("berbr-footer").h(44).flex_none().pl(8).pr(10).gap(4).items_center().border_t_1().border_color(t.border)
+        .child(scopePicker(this, t))
         .child(keyboardControl(iconButton(t, "refresh", "refresh", "Refresh (r)", cx => this.refresh(cx, false, true),
           {disabled, spinning:this.loading, size:26}), cx => this.refresh(cx, false, true), disabled))
         .child(keyboardControl(iconButton(t, "settings", "settings", "Settings", () => this.formOverlay("settings"), {disabled, size:26}),
           () => this.formOverlay("settings"), disabled))
-        .child(keyboardControl(h_flex().id("new"), () => this.formOverlay("new"), disabled)
-          .h(28).ml(4).pl(8).pr(10).gap(5).flex_none().items_center().rounded(8).cursor_pointer().opacity(disabled ? 0.4 : 1)
-          .bg(t.raised).border_1().border_color(t.border)
-          .text_size(12).font_medium().text_color(t.foreground).tooltip("New task (n)").accessibility_label("New task")
-          .hover(el => el.bg(t.hover))
-          .on_click((_event, cx) => {cx.stop_propagation(); if (!disabled) this.formOverlay("new");})
-          .child(icon("plus", 12).text_color(t.muted)).child("New task")));
+        .child(keyboardControl(h_flex().id("new"), () => this.formOverlay("new"), this.busy)
+          .h(28).ml(4).pl(8).pr(10).gap(5).flex_none().items_center().rounded(8).cursor_pointer().opacity(this.busy ? 0.4 : 1)
+          .bg(t.solid).text_size(12).font_medium().text_color(t.solid_foreground).tooltip("New task (n)").accessibility_label("New task")
+          .hover(el => el.opacity(this.busy ? 0.4 : 0.88))
+          .on_click((_event, cx) => {cx.stop_propagation(); if (!this.busy) this.formOverlay("new");})
+          .child(icon("plus", 12).text_color(t.solid_foreground)).child("New task")));
   }
 }

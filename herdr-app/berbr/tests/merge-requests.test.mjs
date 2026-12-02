@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mergeRequests, mrListPills, PanelModel} from "../model.js";
+import {mergeRequests, mrListPills, groupMrSections, PanelModel} from "../model.js";
 
 const mr = (id, extra = {}) => ({kind:"mr", id, label:`!${id} Change`, state:"opened",
   url:`https://gitlab.example/group/repo/-/merge_requests/${id}`, ...extra});
@@ -100,4 +100,27 @@ test("MR catalog keeps fallback labels clean for live and cached data", () => {
       assert.ok(!pill.spin);
     }
   }
+});
+
+test("groupMrSections orders Needs attention before Ready to merge, In review, Drafts and Completed", () => {
+  const mrs = mergeRequests([
+    mr(44, {draft:true, ci:"pending", label:"#44 Add keyboard shortcuts"}),
+    mr(43, {ci:"failed", label:"#43 Retry interrupted uploads"}),
+    mr(42, {ci:"success", ready:true, approvals:1, label:"#42 Keep settings across restarts"}),
+    mr(41, {ci:"running", label:"#41 In flight"}),
+    mr(40, {state:"merged", label:"#40 Merged earlier"}),
+  ]);
+  const openGroups = groupMrSections(mrs, {showCompleted:false});
+  assert.deepEqual(openGroups.map(group => [group.id, group.rows.map(row => row.label)]), [
+    ["needs", ["#43 Retry interrupted uploads"]],
+    ["ready", ["#42 Keep settings across restarts"]],
+    ["review", ["#41 In flight"]],
+    ["draft", ["#44 Add keyboard shortcuts"]],
+  ]);
+  const withCompleted = groupMrSections(mrs, {showCompleted:true, collapsed:new Set(["draft"])});
+  assert.equal(withCompleted.find(group => group.id === "done").rows.length, 1);
+  assert.equal(withCompleted.find(group => group.id === "draft").expanded, false);
+  const searched = groupMrSections(mrs, {showCompleted:false, query:"shortcuts", collapsed:new Set(["draft"])});
+  assert.equal(searched.length, 1);
+  assert.equal(searched[0].expanded, true);
 });

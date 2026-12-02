@@ -72,9 +72,28 @@ export function segmented(t, id, options, value, action, disabled = false) {
       .on_click((_event, cx) => { if (!disabled) action(key, cx); }).child(label)));
 }
 
-export function sectionHeader(t, id, label, count, expanded = true, toggle = null, {selected = false} = {}) {
+export function choiceButton(t, id, keyLabel, label, action, disabled = false) {
+  return keyboardControl(h_flex().id(id), action, disabled)
+    .h(25).px(7).gap(5).min_w(0).max_w("100%").items_center().rounded(6)
+    .bg(t.raised).border_1().border_color(t.border).text_size(11.5).text_color(t.foreground)
+    .cursor_pointer().opacity(disabled ? 0.4 : 1)
+    .hover(el => el.bg(t.hover).border_color(t.accent))
+    .on_click((_event, cx) => { cx.stop_propagation(); if (!disabled) action(cx); })
+    .child(div().flex_none().px(4).py(0.5).rounded(3).bg(t.background).border_1().border_color(t.border)
+      .text_size(10).text_color(t.muted).child(keyLabel))
+    .child(div().min_w(0).truncate().child(label));
+}
+
+export function countBadge(t, count, {urgent = false, active = false} = {}) {
+  return div().flex_none().px(5).py(0.5).rounded_full()
+    .bg(urgent ? tint(t.blocked, "22", t.raised) : active ? t.background : t.raised)
+    .text_size(10.5).text_color(urgent ? t.blocked : active ? t.muted : t.dim)
+    .child(String(count));
+}
+
+export function sectionHeader(t, id, label, count, expanded = true, toggle = null, {selected = false, prefix = "section"} = {}) {
   const urgent = id === "needs";
-  return h_flex().id(`section-${id}`).h(28).mt(6).flex_none().px(8).gap(6).items_center().text_size(11)
+  return h_flex().id(`${prefix}-${id}`).h(28).mt(6).flex_none().px(8).gap(6).items_center().text_size(11)
     .text_color(t.dim).font_medium().rounded(8).when(selected, el => el.bg(t.selected))
     .when(Boolean(toggle), el => el.cursor_pointer().hover(s => s.bg(selected ? t.selected : t.hover).text_color(t.foreground))
       .on_click((_event, cx) => {cx.stop_propagation(); toggle(cx);})

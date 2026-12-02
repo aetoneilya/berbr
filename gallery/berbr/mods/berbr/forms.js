@@ -297,14 +297,16 @@ function namingModelPicker(view, t, disabled) {
 function settingsForm(view, t) {
   const disabled = view.busy || view.loading || !view.settingsReady;
   return v_flex().size_full().min_h(0).p(24).gap(16).bg(t.popover).text_color(t.foreground)
-    .child(div().text_size(20).font_semibold().child("Settings"))
-    .child(div().text_size(12).text_color(t.dim).child("Default agent for new tasks in every project."))
-    .child(field(t, "Default agent", segmented(t, "default-agent", [["codex", "Codex"], ["claude", "Claude"]], view.agent,
-      (value, cx) => {view.agent = value; cx.notify();}, disabled)))
+    .child(v_flex().gap(4)
+      .child(div().text_size(18).font_semibold().child("Settings"))
+      .child(div().text_size(12).text_color(t.dim).child("Default agent for new tasks across projects.")))
+    .child(div().p(12).rounded(8).bg(t.background).border_1().border_color(t.border)
+      .child(field(t, "Default agent", segmented(t, "default-agent", [["codex", "Codex"], ["claude", "Claude"]], view.agent,
+        (value, cx) => {view.agent = value; cx.notify();}, disabled))))
     .when(view.loading, el => el.child(div().text_size(12).text_color(t.dim).child("Loading settings…")))
     .when(Boolean(view.error), el => el.child(errorLine(view, t)))
     .child(div().flex_1())
-    .child(h_flex().gap(8).justify_end().child(cancel(view, t))
+    .child(h_flex().pt(12).border_t_1().border_color(t.border).gap(8).justify_end().child(cancel(view, t))
       .child(button(t, "save-settings", "Save", cx => view.submitSettings(cx), "primary", disabled, view.busy)));
 }
 
@@ -323,7 +325,8 @@ function namingSettings(view, t) {
       .on_click((_event, cx) => {cx.stop_propagation(); toggle(cx);})
       .child(icon(view.namingExpanded ? "chevron-down" : "chevron-right", 12))
       .child(div().text_size(12).child("Task naming")))
-    .when(view.namingExpanded, el => el.child(v_flex().id("naming-details").flex_none().gap(10)
+    .when(view.namingExpanded, el => el.child(v_flex().id("naming-details").flex_none().p(12).gap(10)
+      .rounded(8).bg(t.background).border_1().border_color(t.border)
       .child(div().text_size(12).text_color(t.dim).whitespace_normal()
         .child("Choose the model that names the task and branch from Description. Saved as the default when you create a task."))
       .when(view.settingsLoading, el => el.child(div().text_size(12).text_color(t.dim).child("Loading models…")))
@@ -365,20 +368,21 @@ function newForm(view, t) {
     if (changed || !["jira", "github"].includes(source)) view.ticket = null;
     view.inputs[source === "smart" ? "description" : "title"].focus(); cx.notify();
   };
-  const tabs = h_flex().gap(16).items_center().border_b_1().border_color(t.border)
+  const tabs = h_flex().h(32).p(2).gap(2).items_center().rounded(8).bg(t.background).border_1().border_color(t.border)
     .children(tabsForProject.map(([id, label, glyph]) => keyboardControl(h_flex().id(`source-${id}`), cx => setSource(id, cx), view.busy)
-      .h(32).flex_none().gap(6).items_center().cursor_pointer().border_b_2()
+      .flex_1().h(26).px(8).min_w(0).gap(5).items_center().justify_center().rounded(6).cursor_pointer()
       .opacity(view.busy ? 0.4 : 1)
-      .border_color(view.source === id ? t.foreground : t.popover)
+      .when(view.source === id, el => el.bg(t.raised).font_medium())
       .text_color(view.source === id ? t.foreground : t.muted).hover(el => el.text_color(t.foreground))
       .on_click((_event, cx) => setSource(id, cx))
-      .child(icon(glyph, 13)).child(div().text_size(13).child(label))));
+      .child(icon(glyph, 12)).child(div().min_w(0).truncate().text_size(12.5).child(label))));
   const needle = text.toLowerCase();
   const shown = issueSource
     ? tickets.filter(ticket => !needle || ticket.key.toLowerCase().includes(needle) || ticket.title.toLowerCase().includes(needle))
     : [];
   const ticketList = !issueSource ? null : v_flex().id("new-tickets").flex_none()
     .h(Math.min(Math.max(shown.length, 1), 5) * 30).overflow_y_scrollbar().gap(2)
+    .rounded(6).bg(t.background).border_1().border_color(t.border)
     .children(shown.map(ticket => keyboardControl(h_flex().id(`new-ticket-${ticket.key}`), cx => {
       view.ticket = view.ticket === ticket.key ? null : ticket.key; view.error = null; cx.notify();
     }, view.busy).h(28).flex_none().px(8).gap(8).items_center().rounded(4).cursor_pointer().opacity(view.busy ? 0.4 : 1).hover(el => el.bg(t.hover))

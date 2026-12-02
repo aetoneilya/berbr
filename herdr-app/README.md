@@ -12,13 +12,13 @@ project-scoped task and MR views, and a portable agent skill.
 
 ## Views and task context
 
-Native GPUI mod in the right panel, alongside Files and Changes. The panel
-has one search row with a **Filters** button. Its popover chooses **Tasks / MR**,
-one or more projects, and whether completed work is shown. The selected project
-scope is saved. Project snapshots load independently, at most two at a time;
+Native GPUI mod in the right panel, alongside Files and Changes. The top toolbar
+has a one-click **Tasks / MRs** switcher with live counts, a **Filters** button, and search.
+Filters chooses **Tasks / MR**, one or more projects, and whether completed work is shown.
+The selected project scope is saved. Project snapshots load independently, at most two at a time;
 failures retain cached rows and identify the affected project. Rows are labelled
 with their project, and actions keep the source project's context even when task
-IDs coincide. One footer below the list holds the project scope, Refresh, Settings and New task;
+IDs coincide. One footer below the list holds a clickable project-scope picker, Refresh, Settings and New task;
 the New task form selects the creation project. The footer keeps the project scope visible
 while the panel has keyboard focus.
 Tasks shows task status and agents needing
@@ -31,9 +31,9 @@ share one link below, beside linked tickets. Statuses use colored icons and text
 containers. Uncommitted changes have a dot beside the worktree name; stopped agents
 show a label without a live status ring.
 
-MR shows a flat list of your GitLab merge requests and GitHub pull requests across the selected projects' configured
-repositories, including MRs without a task or local checkout. Each MR appears once,
-with its repository, associated tasks, CI, approvals, unresolved discussions,
+MR shows a deduplicated list of your GitLab merge requests and GitHub pull requests across the selected projects' configured
+repositories, including MRs without a task or local checkout, grouped by actionability (Needs attention, Ready to merge, In review, Drafts).
+Each MR appears once, with its repository, associated tasks (and a direct `↳ Task` jump), CI, approvals, unresolved discussions,
 draft/conflict and merge readiness. Click or press Enter to open it in the browser;
 right-click offers the usual link/branch actions. Search matches titles, branches,
 repositories and task names. The last Tasks / MR choice is saved for each project;
@@ -53,9 +53,9 @@ Errors and warnings start as compact summaries. Expand a summary to read and
 select the full diagnostic in a bounded scroll area.
 
 Expanded tasks group MR/CI metadata and agents under each worktree, with an always-visible
-terminal button. Shared columns and a hairline between worktree groups distinguish them without connecting
+terminal button, while clean merged worktrees fold alongside active branches. Shared columns and a hairline between worktree groups distinguish them without connecting
 lines or nested branch frames. All agents remain visible, with their questions directly below.
-The bottom action row contains Note, Artifacts, History and the task menu.
+The bottom action row contains Note, Artifacts, History (with non-zero item counts) and the task menu.
 Close task and Add ticket remain available in that menu. Tickets appear beside associated MRs,
 with their full title on hover and a link to the tracker. Unlinked open tickets are collapsed under “Tickets without MR” below the title;
 open tickets linked only to collapsed History remain in that list until History opens.

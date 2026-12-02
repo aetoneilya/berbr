@@ -67,6 +67,8 @@ test("agent activity strips leading brands and spinners, preserving the actual a
     ["Claude — Reading files", "claude-code", "Reading files"],
     ["✳️ Claude Code — Fixing tests", "claude", "Fixing tests"],
     ["claude-code - Running tests", "Claude Code", "Running tests"],
+    ["Codex · Isolating the cache", "codex", "Isolating the cache"],
+    ["Claude Code • Checking status", "claude", "Checking status"],
     ["Fixing Codex tests", "codex", "Fixing Codex tests"],
     ["Codexify tests", "codex", "Codexify tests"],
     ["  Working  ", null, "Working"],
@@ -412,7 +414,7 @@ test("task details match live agents, deduplicate loose MRs and exclude subtask 
 });
 
 test("task details handle empty content, direct MRs and bounded plain excerpts", () => {
-  const empty = {tickets:{open:[], closed:[]}, trees:[], mainAgents:[], openMrs:[], history:[], subtasks:[], excerpt:""};
+  const empty = {tickets:{open:[], closed:[]}, trees:[], mainAgents:[], openMrs:[], history:[], subtasks:[], excerpt:"", currentState:"", currentStateTruncated:false, stateItems:[]};
   assert.deepEqual(taskDetail(), empty);
   assert.deepEqual(taskDetail({body:null, children:null}), empty);
   assert.equal(taskDetail({body:"![[drawing]]\n\n- **Bold** and `code`"}).excerpt, "Bold and code");
@@ -875,4 +877,86 @@ test("detached ticket associations stay hidden even when the MR catalog still co
   const mr = {kind:"mr", id:"mr", state:"opened", tickets:["DEMO-1", "DEMO-2"]};
   const task = {kind:"task", excluded_tickets:["DEMO-1"], children:[{kind:"tree", children:[mr]}]};
   assert.deepEqual(taskDetail(task).trees[0].tickets, ["DEMO-2"]);
+});
+
+test("task goal skips agent operational instructions and duplicate headings while extracting explicit goals", () => {
+  const ucpLike = {
+    kind:"task", id:"task:ucp-3", task:"ucp-3", title:"Миграция тоглов на кешируемые конфиги",
+    body:[
+      "Прочитай полный контекст задачи. Убедись, что новая ветка чистая и основана на актуальном origin/master. Сообщи кратко, что контекст принят, и жди следующей команды Ильи. Не начинать миграцию, не пушить, не создавать МР.",
+      "# Миграция тоглов на кешируемые конфиги",
+      "Создано по прямому запросу Ильи 2026-11-09 из задачи `a2i refactor`. Цель — продолжить перенос конфигураций платформенных codeless-селекторов на кешируемые candidates_providers и подготовить МР.",
+    ].join("\n\n"),
+    body_truncated:true,
+  };
+  const detail = taskDetail(ucpLike);
+  assert.ok(!detail.excerpt.includes("Прочитай полный контекст"));
+  assert.ok(detail.excerpt.startsWith("Продолжить перенос конфигураций платформенных codeless-селекторов"));
+
+  const similarityLike = {
+    kind:"task", id:"task:ucp-5", task:"ucp-5", title:"Similarity Extractor с юзерским якорным ембедом",
+    body:[
+      "## UCP-59860: Similarity Extractor с юзерским/якорным ембедом",
+      "референсы\nVkPostRecentEventsProfilesSimilarityFeatureExtractor\n? VkFeedLSHRecentEventsFeatureExtractor",
+      "ConfigurableCosineSimilarityFeatureExtractor решает другую задачу, хоть и похож по названию:",
+      "Предложение: вынести на платформу единый декларативный extractor similarity(item, user bucket).",
+    ].join("\n\n"),
+  };
+  assert.equal(taskDetail(similarityLike).excerpt,
+    "Вынести на платформу единый декларативный extractor similarity(item, user bucket).");
+
+  const handoffTask = {
+    kind:"task", id:"task:berbr-12", task:"berbr-12", title:"Improve agent prompts",
+    body:"Implement the English prompt changes reviewed with Claude in /private/tmp/berbr-prompt-review/proposal.md. No commits or pushes.",
+    current_state:"### Intended outcome\nUse a concise current snapshot instead of a chronological diary.\n\n### Verified\nAll tests passed.",
+  };
+  const handoffDetail = taskDetail(handoffTask);
+  assert.equal(handoffDetail.excerpt, "Use a concise current snapshot instead of a chronological diary.");
+  assert.deepEqual(handoffDetail.stateItems.map(item => item.heading), ["Verified"]);
+});
+
+test("current state separates from requirements, stays searchable, and distills noisy walls into prioritized summary items", () => {
+  for (const heading of ["### Current state", "###### Current state", "## current state"]) {
+    const task = {kind:"task", id:"task:demo-1", current_state:null,
+      body:`${heading}\nLogin crashes when the token expires.\n\n### Desired\nRefresh silently.`};
+    assert.ok(taskDetail(task).excerpt.includes("token expires"));
+    for (const query of ["token expires", "refresh silently"])
+      assert.ok(new PanelModel().update({rows:[task]}, [], [], {query}).rows.includes(task));
+  }
+  const shortState = "### Outcome\nImplementation ready.\n\n### Blocker\nCredentials missing.\n\n### Next action\nRun the upgrade check.";
+  const detail = taskDetail({body:"Long requirements. ".repeat(200), body_truncated:true,
+    current_state:shortState, current_state_truncated:false});
+  assert.ok(detail.excerpt.startsWith("Long requirements."));
+  assert.equal(detail.currentStateTruncated, false);
+  assert.deepEqual(detail.stateItems, [
+    {heading:"Blocker", text:"Credentials missing.", tone:"blocked"},
+    {heading:"Next action", text:"Run the upgrade check.", tone:"accent"},
+    {heading:"Outcome", text:"Implementation ready.", tone:"dim"},
+  ]);
+  const legacy = "Requirements.\n\n## Agent notes\nOld history.\n## Current state\n- Migrated feed\n- Waiting on QA\n## Links\nNot state.";
+  assert.deepEqual(taskDetail({body:legacy}).stateItems.map(item => item.text), ["Migrated feed", "Waiting on QA"]);
+  assert.deepEqual(taskDetail({body:legacy, current_state:null}).stateItems, []);
+  assert.equal(taskDetail({body:"```md\n## Current state\nExample only.\n```"}).currentState, "");
+
+  const giant = [
+    "### ucp-3 / UCP-64539 — 17Nov2026",
+    "Universal diagnosis archived: report.md. Snapshot owner t62. Requirements в description обязательны.",
+    "### Единый образ, 18 ноября",
+    "Созданы семь открытых Toggles MR.",
+    "### VK Ozon, vm-ai 1 декабря · координатор t1nw",
+    "На /91 (06e251e1db1c): A/A и A/B 60/60 совпали. Данные: vk-ozon-ab/.",
+    "### Яндекс Маркет, canary 2 декабря · t1nw",
+    "4/4 yamarket-base:11.0 и https://toggles.vk.team/yamarket/merge-requests/19 проверены.",
+    "### Решение",
+    "Переведём все рекомы единого образа на `platform_snapshot_index`.",
+  ].join("\n\n");
+  const row = {kind:"task", id:"task:ucp-3", task:"ucp-3", body:"Goal sentence.", current_state:giant};
+  const distilled = taskDetail(row).stateItems;
+  assert.equal(distilled[0].heading, "Решение");
+  assert.equal(distilled[0].tone, "accent");
+  assert.equal(distilled[1].heading, "Яндекс Маркет, canary 2 декабря");
+  assert.ok(distilled[1].text.includes("yamarket!19"));
+  assert.equal(distilled[2].heading, "VK Ozon, vm-ai 1 декабря");
+  assert.ok(!distilled[2].text.includes("06e251e1db1c"));
+  assert.ok(new PanelModel().update({rows:[row]}, [], [], {query:"platform_snapshot_index"}).rows.includes(row));
 });
