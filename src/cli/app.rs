@@ -31,18 +31,18 @@ pub(super) fn snapshot(projects: &[Config], chosen: usize, cached: bool) -> Resu
         .map(|n| row_with_history(&table, n, None, &stopped))
         .collect();
     add_artifact_paths(&mut rows, &config.name);
-    println!(
-        "{}",
-        json!({
-            "version": 3, "project": config.name,
-            "projects": projects.iter().map(|c| json!({"name":c.name,"cwd":c.repos.first().map(|r|&r.path),"agent":c.workflow.agent,"integrations":{"jira":c.jira.is_some(),"github":c.has_github()}})).collect::<Vec<_>>(),
-            "rows": rows, "merge_requests": merge_request_rows(&table), "warnings": table.warnings, "debug": crate::log::debug_enabled(),
-            "settings": {"agent":config.workflow.agent, "generation_agent":config.workflow.generation_agent,
-                "generation_model":config.workflow.generation_model},
-            "store": if config.vault.own { "berbr" } else { "vault" },
-            "sources": {"jira":format!("{:?}",table.jira.fresh),"gitlab":format!("{:?}",table.gitlab.fresh),"github":format!("{:?}",table.github.fresh)}
-        })
-    );
+    let mut payload = serde_json::to_vec(&json!({
+        "version": 3, "project": config.name,
+        "projects": projects.iter().map(|c| json!({"name":c.name,"cwd":c.repos.first().map(|r|&r.path),"agent":c.workflow.agent,"integrations":{"jira":c.jira.is_some(),"github":c.has_github()}})).collect::<Vec<_>>(),
+        "rows": rows, "merge_requests": merge_request_rows(&table), "warnings": table.warnings, "debug": crate::log::debug_enabled(),
+        "settings": {"agent":config.workflow.agent, "generation_agent":config.workflow.generation_agent,
+            "generation_model":config.workflow.generation_model},
+        "store": if config.vault.own { "berbr" } else { "vault" },
+        "sources": {"jira":format!("{:?}",table.jira.fresh),"gitlab":format!("{:?}",table.gitlab.fresh),"github":format!("{:?}",table.github.fresh)}
+    }))
+    .map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    crate::log::write_stdout(&payload)?;
     Ok(())
 }
 

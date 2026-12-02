@@ -20,7 +20,7 @@ pub(super) fn run(projects: &[Config], dry_run: bool) -> Result<(), String> {
     let target_config = config::berbr_home().join("config.toml");
     let vaulted: Vec<&Config> = projects.iter().filter(|p| !p.vault.own).collect();
     if vaulted.is_empty() {
-        println!("Tasks already live in {}", config::berbr_home().display());
+        crate::outln!("Tasks already live in {}", config::berbr_home().display());
         return Ok(());
     }
     let text = std::fs::read_to_string(&source)
@@ -38,31 +38,32 @@ pub(super) fn run(projects: &[Config], dry_run: bool) -> Result<(), String> {
         migrate_project(project, dry_run, &mut report)?;
     }
     let verb = if dry_run { "Would copy" } else { "Copied" };
-    println!(
+    crate::outln!(
         "{verb} {} task(s), {} closed into done/",
-        report.copied, report.closed
+        report.copied,
+        report.closed
     );
     for skipped in &report.skipped {
-        println!("  skipped {skipped}");
+        crate::outln!("  skipped {skipped}");
     }
     if target_config.exists() {
-        println!("{} exists; left as it is", target_config.display());
+        crate::outln!("{} exists; left as it is", target_config.display());
     } else if dry_run {
-        println!(
+        crate::outln!(
             "Would write {} from {}",
             target_config.display(),
             source.display()
         );
     } else {
         write_new(&target_config, &own_config)?;
-        println!(
+        crate::outln!(
             "Wrote {} from {} (kept)",
             target_config.display(),
             source.display()
         );
     }
     if !dry_run {
-        println!(
+        crate::outln!(
             "The vault's notes are untouched: delete them once this looks right. To go back, remove {}.",
             target_config.display()
         );

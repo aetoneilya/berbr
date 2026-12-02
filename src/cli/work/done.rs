@@ -1,9 +1,10 @@
 //! `berbr done` and `berbr attach`: closing a task or worktrees, attaching a ticket.
 
 use super::common::{
-    Terminal, Ui, confirm, err, find_task, is_ticket_key, list, resolve_task, resolve_tree,
+    Terminal, Ui, confirm, err, find_task, is_ticket_key, list, normalize_target_path,
+    resolve_task, resolve_tree, tree_matches_target,
 };
-use super::launch::{close_herdr_views, close_herdr_views_outside};
+use super::launch::plan_herdr_views_outside;
 use crate::cli::DoneArgs;
 use crate::cli::load;
 use crate::client::gitlab::{MergeRequest, MrState};
@@ -36,9 +37,9 @@ pub(in crate::cli) fn cli_done(config: &Config, args: DoneArgs) -> Result<(), St
         if !plan.blockers.is_empty() {
             return Err(not_finished(plan.name(), &plan.blockers));
         }
-        println!("Closing task \"{}\":", plan.name());
+        crate::outln!("Closing task \"{}\":", plan.name());
         for step in plan.steps() {
-            println!("  {step}");
+            crate::outln!("  {step}");
         }
         if !args.yes && !confirm(plan.question())? {
             return Ok(());
@@ -107,7 +108,7 @@ fn cleanup_closed_task(task: &Task, args: DoneArgs) -> Result<(), String> {
         }
         herdr::close_pane(pane).map_err(err)?;
     }
-    println!(
+    crate::outln!(
         "\"{}\" is already done; remaining tagged panes closed",
         task.name
     );
@@ -115,7 +116,7 @@ fn cleanup_closed_task(task: &Task, args: DoneArgs) -> Result<(), String> {
 }
 
 fn print(line: String) {
-    println!("{line}");
+    crate::outln!("{line}");
 }
 
 /// Serializable projection of the same plans executed by `done`. Candidate
@@ -165,16 +166,16 @@ struct Kept {
 impl DonePlan {
     fn print(&self, json: bool) -> Result<(), String> {
         if json {
-            println!("{}", serde_json::to_string(self).map_err(err)?);
+            crate::outln!("{}", serde_json::to_string(self).map_err(err)?);
         } else {
             for blocker in &self.blockers {
-                println!("blocked: {blocker}");
+                crate::outln!("blocked: {blocker}");
             }
             for step in &self.steps {
-                println!("  {step}");
+                crate::outln!("  {step}");
             }
             for kept in &self.keep {
-                println!("keep {}: {}", kept.tree, kept.reason);
+                crate::outln!("keep {}: {}", kept.tree, kept.reason);
             }
         }
         Ok(())
@@ -485,10 +486,18 @@ pub(crate) fn finish_task(
     } else {
         Some(config.jira_client()?)
     };
+    let task_name = plan.name().to_string();
+    let mains = plan.table.mains.clone();
     let store = config.vault.own.then_some(&config.vault);
-    finish_task_with(plan, force, store, say, &mut |key| {
+    let result = finish_task_with(plan, force, store, say, &mut |key| {
         close_in_jira(jira.as_ref().ok_or("Jira unavailable")?, key)
-    })
+    });
+    if result.is_ok() {
+        for main in &mains {
+            worktree::release_task_reservations(main, &config.workflow.worktree_dir, &task_name);
+        }
+    }
+    result
 }
 
 /// `store`: berbr's own task folder, where a closed task moves to `done/`.
@@ -510,6 +519,12 @@ fn finish_task_with(
         ..
     } = plan;
     let row = &table.tasks[row];
+    let space = row.space.as_deref().filter(|_| herdr::available());
+    let herdr_views: Vec<_> = row
+        .trees
+        .iter()
+        .map(|&t| plan_herdr_views_outside(&table.tree(t).wt.path, space))
+        .collect();
     let mut problems = Vec::new();
     for &t in &row.trees {
         let tree = table.tree(t);
@@ -589,9 +604,8 @@ fn finish_task_with(
 
     // last: this may close the tab wt itself runs in, and a popup over it;
     // whatever is in the task's workspace goes with it in one call
-    let space = row.space.as_deref().filter(|_| herdr::available());
-    for &t in &row.trees {
-        close_herdr_views_outside(&table.tree(t).wt.path, space, &mut |e| problems.push(e));
+    for views in herdr_views {
+        views.close(&mut |e| problems.push(e));
     }
     if let Some(space) = space
         && let Err(e) = herdr::close_workspace(space)
@@ -622,7 +636,13 @@ fn finish_task_with(
 /// `berbr done --tree <worktree>` and `berbr done --merged`: worktrees go one by one, each
 /// once it is finished.
 fn done_trees(config: &Config, args: DoneArgs) -> Result<(), String> {
-    let (table, warning) = trees_for_done_with(config, args.force, args.dry_run)?;
+    let target_tree = if !args.merged {
+        resolve_local_tree_target(config, args.tree.as_deref(), args.repo.as_deref())?
+    } else {
+        None
+    };
+    let (table, warning) =
+        trees_for_done_with(config, args.force, args.dry_run, target_tree.clone())?;
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
@@ -655,12 +675,12 @@ fn done_trees(config: &Config, args: DoneArgs) -> Result<(), String> {
         return Err(not_finished("worktrees", &plan.blockers));
     }
     if plan.trees.is_empty() {
-        println!("No finished worktrees");
+        crate::outln!("No finished worktrees");
         return Ok(());
     }
-    println!("Finished worktrees:");
+    crate::outln!("Finished worktrees:");
     for step in &plan.steps {
-        println!("  {step}");
+        crate::outln!("  {step}");
     }
     if !args.yes && !confirm("Remove all of them?")? {
         return Ok(());
@@ -668,19 +688,106 @@ fn done_trees(config: &Config, args: DoneArgs) -> Result<(), String> {
     let mut removed = Vec::new();
     for t in plan.trees {
         let tree = table.tree(t);
+        let views = plan_herdr_views_outside(&tree.wt.path, None);
         match remove_tree(tree, mr_of(&table, tree), false, false, &mut print) {
             Ok(kept) => {
                 kept.into_iter().for_each(|k| eprintln!("{k}"));
-                removed.push(tree);
+                removed.push(views);
             }
             Err(e) => eprintln!("{}: {e}", tree.wt.name()),
         }
     }
     // last: this may close the pane wt itself runs in
-    for tree in removed {
-        close_herdr_views(&tree.wt.path, &mut |e| eprintln!("{e}"));
+    for views in removed {
+        views.close(&mut |e| eprintln!("{e}"));
     }
     Ok(())
+}
+
+/// Fail fast on a missing or ambiguous `--tree` target using local `git worktree list`,
+/// avoiding seconds of remote/status fetches when the checkout is already gone, and
+/// returning the resolved worktree path so `git status` runs only in that checkout.
+fn resolve_local_tree_target(
+    config: &Config,
+    name: Option<&str>,
+    repo_filter: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if config.repos.is_empty() {
+        return Err("no [[repo]] in ~/.config/berbr/config.toml".into());
+    }
+    let filter_main = repo_filter
+        .map(|repo| worktree::main_checkout(repo).map_err(err))
+        .transpose()?;
+    let cwd_root = if name.is_none() {
+        std::env::current_dir()
+            .ok()
+            .and_then(|d| worktree::worktree_root(&d).ok())
+    } else {
+        None
+    };
+    let candidate_path = name.and_then(normalize_target_path);
+    let mut seen_mains = Vec::new();
+    let mut matches = Vec::new();
+    let mut first_repo_error = None;
+    let mut matched_main = false;
+    for repo in &config.repos {
+        let main = match worktree::main_checkout(&repo.path) {
+            Ok(main) => main,
+            Err(e) => {
+                if first_repo_error.is_none() {
+                    first_repo_error = Some(err(e));
+                }
+                continue;
+            }
+        };
+        if filter_main.as_ref().is_some_and(|only| only != &main) || seen_mains.contains(&main) {
+            continue;
+        }
+        seen_mains.push(main.clone());
+        if let Some(candidate) = &candidate_path
+            && (&main == candidate
+                || matches!(
+                    (main.canonicalize(), candidate.canonicalize()),
+                    (Ok(a), Ok(b)) if a == b
+                ))
+        {
+            matched_main = true;
+        }
+        let trees = match worktree::linked_worktrees(&main) {
+            Ok(trees) => trees,
+            Err(e) => {
+                if first_repo_error.is_none() {
+                    first_repo_error = Some(err(e));
+                }
+                continue;
+            }
+        };
+        if let Some(name) = name {
+            for wt in trees {
+                if tree_matches_target(&wt, name) {
+                    matches.push(wt.path);
+                }
+            }
+        } else if let Some(root) = &cwd_root
+            && let Some(wt) = trees.into_iter().find(|wt| &wt.path == root)
+        {
+            return Ok(Some(wt.path));
+        }
+    }
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    match matches.as_slice() {
+        [path] => Ok(Some(path.clone())),
+        [] if matched_main => Err(format!("Cannot remove the main checkout {name}")),
+        [] if seen_mains.is_empty() => {
+            Err(first_repo_error.unwrap_or_else(|| format!("No worktree named {name}")))
+        }
+        [] => Err(format!("No worktree named {name}")),
+        _ => Err(format!(
+            "Worktree {name} is ambiguous; use its full path or --repo with done --tree"
+        )),
+    }
 }
 
 /// Worktrees with their MRs, and what to warn about. GitLab did not answer: the
@@ -690,22 +797,22 @@ pub(crate) fn trees_for_done(
     config: &Config,
     force: bool,
 ) -> Result<(Table, Option<String>), String> {
-    trees_for_done_with(config, force, false)
+    trees_for_done_with(config, force, false, None)
 }
 
 fn trees_for_done_with(
     config: &Config,
     force: bool,
     read_only: bool,
+    target_tree: Option<std::path::PathBuf>,
 ) -> Result<(Table, Option<String>), String> {
     if config.repos.is_empty() {
         return Err("no [[repo]] in ~/.config/berbr/config.toml".into());
     }
-    let table = if read_only {
-        table::build_read_only(config, Vec::new())
-    } else {
-        table::build(config, Vec::new(), true)
-    };
+    // Removing a single worktree with --force skips remote blockers, so use
+    // local git refs + cached MR state instead of stalling on offline VPNs.
+    let online = read_only || !(force && target_tree.is_some());
+    let table = table::build_trees_for_done(config, online, read_only, target_tree);
     let warning = table
         .gitlab
         .warning
@@ -779,12 +886,13 @@ pub(crate) fn finish_tree(
     say: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     let tree = plan.table.tree(plan.tree);
+    let views = plan_herdr_views_outside(&tree.wt.path, None);
     // forced, the files go but a branch with commits found nowhere else stays
     if let Some(kept) = remove_tree(tree, mr_of(&plan.table, tree), false, force, say)? {
         say(kept);
     }
     // last: this may close the pane wt itself runs in
-    close_herdr_views(&tree.wt.path, say);
+    views.close(say);
     Ok(())
 }
 

@@ -13,7 +13,7 @@ pub(super) fn run() -> Result<(), String> {
         ),
         Err(e) => (json!([]), Some(e.to_string())),
     };
-    println!(
+    crate::outln!(
         "{}",
         json!({"programs":programs,"projects":config,"config_error":error,"config_path":crate::config::config_path(),"next":"Connect a repository: berbr init --repo <path> --agent codex. For GitHub authentication: gh auth login --hostname github.com."})
     );

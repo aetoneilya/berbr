@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState, TextView } from "gpui-base";
 import { appHome, exec, focused, spaces, agents, panes, terminals, theme, run, props,
-  openOverlay, closeOverlay, notify, shared, setShared, nextCommand, hc } from "herdr";
+  openOverlay, closeOverlay, notify, shared, setShared, nextCommand, hc, window } from "herdr";
 import { forgeName, changeKind, changeNumber, githubIssue, walk, sectionLabels, taskSpace, rowMenu, taskDetail, agentIdentity, agentRole,
   normalizeTicketState, ticketTitle,
   cleanCliText, isClosedTicket, newTaskArgs, freeTickets,
@@ -9,7 +9,7 @@ import { forgeName, changeKind, changeNumber, githubIssue, walk, sectionLabels, 
 import { icon, iconButton, button, chip, sectionHeader, statusMark, kbd, pill, tag, tint, keyboardControl } from "./ui.js";
 import { formView, initNote, noteKey } from "./forms.js";
 import { initArtifacts, loadArtifacts, refreshArtifacts, artifactItems, renderArtifact, setArtifactsExpanded, artifactsExpanded, openArtifactFolder } from "./artifacts.js";
-import { log, logRun, setDebug } from "./log.js";
+import { log, logRun, setDebug, subcommand, flushLog } from "./log.js";
 import {combineProjects, protectSpaceBindings, scopeSummary, ProjectLoader, spaceBindingBlocker} from "./scope.js";
 import {boardFilters} from "./filters.js";
 
@@ -43,7 +43,7 @@ export default class Berbr extends View {
     if (this.scopeProjects?.length === 1) this.view = this.savedView(this.scopeProjects[0]);
     this.pendingProject = null;
     this.snapshots = new Map(); // the last one of every project shown, for instant switching
-    this.data = null; this.error = null; this.busy = false; this.loading = false;
+    this.data = null; this.error = null; this.busy = false; this.loading = false; this.pendingRefresh = false;
     this.expandedBanners = new Map();
     this.filter = ""; this.all = false; this.selected = null; this.hovered = null;
     this.expanded = null; this.busyAction = null;
@@ -135,21 +135,27 @@ export default class Berbr extends View {
     if (!this.form) {
       this.refresh(cx, true);
       cx.timer.every(1000, cx => {
+        flushLog();
+        if (window()?.visible === false) return;
         this.syncFocus(cx);
         const live = this.liveState();
         this.syncBlocked(live.rows, cx, false, live);
       });
       cx.timer.every(30000, cx => {
+        if (window()?.visible === false) return;
         this.withLive(live => {
           this.refresh(cx, true);
           if (live.rows.some(row => row.kind === "task" && live.signal(row).working)) cx.notify();
         });
       });
-      cx.timer.every(300000, cx => this.refresh(cx));
+      cx.timer.every(300000, cx => {
+        if (window()?.visible === false) return;
+        this.refresh(cx);
+      });
       cx.spawn(async cx => {
         for (;;) {
           const command = await nextCommand();
-          if (command === "refresh") this.refresh(cx, true);
+          if (command === "refresh") { flushLog(); this.refresh(cx, true, false, {interrupt:true}); }
           if (command === "new") this.formOverlay("new");
           if (command === "tasks" || command === "mrs") this.switchView(command, cx);
           if (command === "filters") {this.filtersOpen = true; this.filtersFocus.focus();}
@@ -185,7 +191,10 @@ export default class Berbr extends View {
         // An older cached snapshot must not win over the completed connection.
         this.load = (this.load ?? 0) + 1; this.loading = false; this.didOnline = false;
         this.busy = false; this.refresh(cx);
-      } catch (error) { this.error = String(error.message ?? error); this.busy = false; }
+      } catch (error) {
+        this.error = String(error.message ?? error); this.busy = false;
+        if (!this.form && this.pendingRefresh) this.refresh(cx, true, false, {interrupt:true});
+      }
       cx.notify();
     });
   }
@@ -247,17 +256,20 @@ export default class Berbr extends View {
         ? `berbr ended without an exit status (code ${result.code}); no diagnostic output was captured`
         : `berbr exited ${result.code}`;
       const message = cleanCliText(result.stderr) || cleanCliText(result.stdout) || fallback;
-      log(`berbr ${args[0]}: ${message}`);
+      log(`berbr ${subcommand(args)}: ${message}`);
       throw new Error(message);
     }
     return result.stdout;
   }
 
-  refresh(cx, cached = false, forcePrompts = false) {
-    if (this.loading || this.busy) return;
-    if (this.scopeProjects !== null && this.data) {this.refreshScope(cx, cached); return;}
+  refresh(cx, cached = false, forcePrompts = false, {interrupt = false} = {}) {
+    if (this.busy) { if (interrupt) this.pendingRefresh = true; return; }
+    if (this.loading && !interrupt) return;
+    if (interrupt && this.loading) { this.load = (this.load ?? 0) + 1; this.scopeEpoch++; this.loading = false; }
+    this.pendingRefresh = false;
+    if (this.scopeProjects !== null && this.data) {this.refreshScope(cx, cached, {interrupt}); return;}
     const desired = shared("berbr.project");
-    if (desired && desired !== this.project) { this.switchProject(desired, cx); return; }
+    if (this.scopeProjects === null && desired && desired !== this.project) { this.switchProject(desired, cx); return; }
     this.loading = true;
     const live = this.liveState();
     this.syncBlocked(live.rows, cx, forcePrompts, live);
@@ -268,7 +280,7 @@ export default class Berbr extends View {
         const data = await this.snapshotLoader.request(this.project, cached, this.scopeEpoch);
         if (load !== this.load) return; // another project was chosen meanwhile
         const desired = shared("berbr.project");
-        if (desired && desired !== requestedProject && desired !== data.project) {
+        if (this.scopeProjects === null && desired && desired !== requestedProject && desired !== data.project) {
           this.loading = false; this.switchProject(desired, cx); return;
         }
         if (this.project !== data.project) this.view = this.savedView(this.scopeProjects?.length === 1 ? this.scopeProjects[0] : data.project);
@@ -349,26 +361,34 @@ export default class Berbr extends View {
     this.refreshScope(cx, true);
   }
 
-  refreshScope(cx, cached) {
-    if (this.loading || this.busy || this.scopeProjects === null) return;
+  refreshScope(cx, cached, {interrupt = false} = {}) {
+    if (this.busy || this.scopeProjects === null) { if (this.busy && interrupt) this.pendingRefresh = true; return; }
+    if (this.loading && !interrupt) return;
+    if (interrupt && this.loading) { this.load = (this.load ?? 0) + 1; this.scopeEpoch++; this.loading = false; }
+    this.pendingRefresh = false;
     const selected = [...this.scopeProjects], epoch = this.scopeEpoch, load = this.load = (this.load ?? 0) + 1;
     this.loading = selected.length > 0;
     if (!selected.length) {this.composeScope(); cx.notify(); return;}
     cx.spawn(async cx => {
-      // The shared loader bounds all epochs to two backends. Every result and
-      // reused request belongs to the current selection epoch.
-      for (let start = 0; start < selected.length; start += 2) {
-        const results = await Promise.allSettled(selected.slice(start, start + 2).map(project => this.snapshotLoader.request(project, cached, epoch)));
+      try {
+        // The shared loader bounds all epochs to two backends. Every result and
+        // reused request belongs to the current selection epoch.
+        for (let start = 0; start < selected.length; start += 2) {
+          const results = await Promise.allSettled(selected.slice(start, start + 2).map(project => this.snapshotLoader.request(project, cached, epoch)));
+          if (load !== this.load) return;
+          results.forEach((result, index) => {
+            const project = selected[start + index];
+            if (result.status === "fulfilled") {this.rememberAgents(result.value); this.snapshots.set(project, result.value); this.scopeErrors.delete(project);}
+            else this.scopeErrors.set(project, String(result.reason?.message ?? result.reason));
+          });
+          this.composeScope(); cx.notify();
+        }
         if (load !== this.load) return;
-        results.forEach((result, index) => {
-          const project = selected[start + index];
-          if (result.status === "fulfilled") {this.rememberAgents(result.value); this.snapshots.set(project, result.value); this.scopeErrors.delete(project);}
-          else this.scopeErrors.set(project, String(result.reason?.message ?? result.reason));
-        });
-        this.composeScope(); refreshArtifacts(this, cx); cx.notify();
+        refreshArtifacts(this, cx);
+      } finally {
+        if (load === this.load) { this.loading = false; cx.notify(); }
       }
       if (load !== this.load) return;
-      this.loading = false; cx.notify();
       if (cached && !this.didOnline) {this.didOnline = true; this.refreshScope(cx, false);}
     });
   }
@@ -729,12 +749,16 @@ export default class Berbr extends View {
         if (before) await before();
         const result = await this.cli(args, project);
         this.busy = false;
-        run("berbr.refresh");
+        if (this.form) run("berbr.refresh");
         if (close && props()?.overlay) closeOverlay(props().overlay);
         after?.();
         notify({title:"Berbr",body:result.trim() || "Done",level:"info"});
-        if (!this.form) this.refresh(cx, true);
-      } catch (error) { this.error = String(error.message ?? error); this.busy = false; }
+        if (!this.form) this.refresh(cx, true, false, {interrupt:true});
+      } catch (error) {
+        this.error = String(error.message ?? error); this.busy = false;
+        if (this.form === "remove-tree" && /^(?:Error:\s*)?No worktree named /i.test(this.error)) run("berbr.refresh");
+        if (!this.form && this.pendingRefresh) this.refresh(cx, true, false, {interrupt:true});
+      }
       this.busyAction = null; cx.notify();
     });
   }
@@ -758,7 +782,9 @@ export default class Berbr extends View {
         if (result.code !== 0) throw new Error(result.stderr.trim() || "Could not open link");
         if (close && props()?.overlay) closeOverlay(props().overlay);
       } catch (error) { this.error = String(error.message ?? error); log(`open ${url}: ${this.error}`); }
-      this.busy = false; this.busyAction = null; cx.notify();
+      this.busy = false; this.busyAction = null;
+      if (!this.form && this.pendingRefresh) this.refresh(cx, true, false, {interrupt:true});
+      cx.notify();
     });
   }
 
@@ -779,6 +805,7 @@ export default class Berbr extends View {
     if (row.kind === "agent") {
       if (live) {
         if (live.focusPane) {
+          if (live.space) run("space.select", {id:live.space});
           if (live.tab) run("tab.select", {id:live.tab});
           run("pane.focus", {terminal:live.address});
         } else run(live.child ? "terminal.peek" : "agent.focus", {terminal:live.address});
@@ -911,7 +938,9 @@ export default class Berbr extends View {
         notify({title:"Berbr", body:"Copied", level:"info"});
         if (props()?.overlay) closeOverlay(props().overlay);
       } catch (error) { this.error = String(error.message ?? error); }
-      this.busy = false; cx.notify();
+      this.busy = false;
+      if (!this.form && this.pendingRefresh) this.refresh(cx, true, false, {interrupt:true});
+      cx.notify();
     });
   }
 
@@ -934,7 +963,9 @@ export default class Berbr extends View {
         notify({title:"Berbr", body:"Agent stopped", level:"info"});
         if (props()?.overlay) closeOverlay(props().overlay);
       } catch (error) { this.error = String(error.message ?? error); }
-      this.busy = false; cx.notify();
+      this.busy = false;
+      if (!this.form && this.pendingRefresh) this.refresh(cx, true, false, {interrupt:true});
+      cx.notify();
     });
   }
 
@@ -947,8 +978,9 @@ export default class Berbr extends View {
     const pane = panes().find(pane => [pane.terminal, pane.pane].includes(row.terminal));
     const term = terminals().find(term => term.address === (pane?.terminal || row.terminal));
     if (term ? term.state !== "live" : !pane?.terminal) return null;
+    const space = pane?.space ?? (pane?.tab ? spaces().find(s => s.tabs?.some(t => t.id === pane.tab))?.id : undefined);
     return {address:term?.address ?? pane.terminal, pane:pane?.pane ?? term.address,
-      tab:pane?.tab, focusPane:Boolean(pane), child:!pane,
+      ...(space ? {space} : {}), tab:pane?.tab, focusPane:Boolean(pane), child:!pane,
       status:term?.status === "error" ? "blocked" : term?.status ?? pane?.status,
       title:term?.title || term?.name || pane?.title || row.label, program:term?.program ?? pane?.program};
   }
@@ -1096,7 +1128,9 @@ export default class Berbr extends View {
         run("berbr.refresh"); closeOverlay(props().overlay);
         notify({title:"Berbr", body:"Settings saved", level:"info"});
       } catch (error) { this.error = String(error.message ?? error); }
-      this.busy = false; cx.notify();
+      this.busy = false;
+      if (!this.form && this.pendingRefresh) this.refresh(cx, true, false, {interrupt:true});
+      cx.notify();
     });
   }
 
@@ -1179,9 +1213,10 @@ export default class Berbr extends View {
   navigateTree(tree, cx, id = tree.id) {
     if (this.busy) return;
     this.selected = id; this.handle.focus();
-    const target = treeFocusTarget(tree, agents(), panes());
+    const target = treeFocusTarget(tree, agents(), panes(), spaces());
     if (target?.agent) run("agent.focus", {terminal:target.terminal});
     else if (target) {
+      if (target.space) run("space.select", {id:target.space});
       if (target.tab) run("tab.select", {id:target.tab});
       run("pane.focus", {terminal:target.terminal});
     }
@@ -1891,7 +1926,7 @@ export default class Berbr extends View {
   render(cx) {
     if (this.form) return this.renderPanel(cx);
     const desired = shared("berbr.project");
-    if (desired && desired !== this.project && desired !== this.pendingProject && !this.busy) {
+    if (this.scopeProjects === null && desired && desired !== this.project && desired !== this.pendingProject && !this.busy) {
       // Not here: switching notifies, and notifying while rendering throws. spawn
       // runs its body at once, still inside render; the sleep resumes after it.
       this.pendingProject = desired;
@@ -1974,12 +2009,12 @@ export default class Berbr extends View {
           {disabled, spinning:this.loading, size:26}), cx => this.refresh(cx, false, true), disabled))
         .child(keyboardControl(iconButton(t, "settings", "settings", "Settings", () => this.formOverlay("settings"), {disabled, size:26}),
           () => this.formOverlay("settings"), disabled))
-        .child(keyboardControl(h_flex().id("new"), () => this.formOverlay("new"), disabled)
-          .h(28).ml(4).pl(8).pr(10).gap(5).flex_none().items_center().rounded(8).cursor_pointer().opacity(disabled ? 0.4 : 1)
+        .child(keyboardControl(h_flex().id("new"), () => this.formOverlay("new"), this.busy)
+          .h(28).ml(4).pl(8).pr(10).gap(5).flex_none().items_center().rounded(8).cursor_pointer().opacity(this.busy ? 0.4 : 1)
           .bg(t.raised).border_1().border_color(t.border)
           .text_size(12).font_medium().text_color(t.foreground).tooltip("New task (n)").accessibility_label("New task")
           .hover(el => el.bg(t.hover))
-          .on_click((_event, cx) => {cx.stop_propagation(); if (!disabled) this.formOverlay("new");})
+          .on_click((_event, cx) => {cx.stop_propagation(); if (!this.busy) this.formOverlay("new");})
           .child(icon("plus", 12).text_color(t.muted)).child("New task")));
   }
 }

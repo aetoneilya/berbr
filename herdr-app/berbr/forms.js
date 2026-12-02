@@ -527,7 +527,11 @@ function removeTreeForm(view, t, p) {
   const summary = p.mr ? `Its ${kind}${key ? ` ${key}` : ""} is ${state}. ` : "";
   const marks = treeMarks(p.tree);
   // known blockers, or the CLI refused: the person may still choose to lose them
-  const forceable = marks.changes > 0 || ["open", "opened"].includes(state) || ["open", "opened"].includes(p.tree?.mr_state) || Boolean(view.error);
+  // (never when the target checkout is already missing or ambiguous)
+  const nonForceableError = Boolean(view.error)
+    && /^(?:Error:\s*)?(?:No worktree named |Cannot remove the main checkout |Worktree .* is ambiguous)/i.test(view.error);
+  const forceable = marks.changes > 0 || ["open", "opened"].includes(state) || ["open", "opened"].includes(p.tree?.mr_state)
+    || (Boolean(view.error) && !nonForceableError);
   return v_flex().size_full().min_h(0).p(24).gap(12).bg(t.popover).text_color(t.foreground)
     .child(div().text_size(15).font_semibold().child(`Remove worktree “${p.tree?.tree ?? "unknown"}”?`))
     .child(v_flex().flex_1().min_h(0).gap(12).overflow_y_scrollbar()

@@ -1,5 +1,5 @@
 import { div } from "gpui-kit";
-import { openOverlay } from "herdr";
+import { openOverlay, window } from "herdr";
 import { icon, iconButton } from "./ui.js";
 
 export function initArtifacts(view, cx) {
@@ -60,7 +60,7 @@ function visibleFolders(view, task, relative = "", result = []) {
 }
 
 export function refreshArtifacts(view, cx) {
-  if (view.busy || view.form || view.view !== "tasks") return;
+  if (window()?.visible === false || view.busy || view.form || view.view !== "tasks") return;
   const task = view.sections().filter(section => section.expanded).flatMap(section => section.rows)
     .find(row => row.id === view.expanded && row.kind === "task");
   if (!task?.artifacts || !artifactsExpanded(view, task)) return;

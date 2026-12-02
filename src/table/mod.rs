@@ -373,12 +373,14 @@ pub fn build(config: &Config, tasks: Vec<Task>, online: bool) -> Table {
             persist: true,
             with_diff: false,
             closing: None,
+            trees_for_done: None,
         },
     );
     crate::trace::time("matching", || matching::assemble(inputs))
 }
 
 /// Fresh planning data, without writing remote or transcript caches.
+#[allow(dead_code)]
 pub fn build_read_only(config: &Config, tasks: Vec<Task>) -> Table {
     matching::assemble(fetch::fetch(
         config,
@@ -389,6 +391,28 @@ pub fn build_read_only(config: &Config, tasks: Vec<Task>) -> Table {
             persist: false,
             with_diff: false,
             closing: None,
+            trees_for_done: None,
+        },
+    ))
+}
+
+/// Worktrees and MRs only for `berbr done --tree` / `berbr done --merged`.
+pub fn build_trees_for_done(
+    config: &Config,
+    online: bool,
+    read_only: bool,
+    target_tree: Option<std::path::PathBuf>,
+) -> Table {
+    matching::assemble(fetch::fetch(
+        config,
+        Vec::new(),
+        fetch::Options {
+            online,
+            cached: true,
+            persist: !read_only,
+            with_diff: false,
+            closing: None,
+            trees_for_done: Some(target_tree),
         },
     ))
 }
@@ -405,6 +429,7 @@ pub fn build_cached(config: &Config, tasks: Vec<Task>) -> Table {
             persist: true,
             with_diff: false,
             closing: None,
+            trees_for_done: None,
         },
     ))
 }
@@ -420,6 +445,7 @@ pub fn build_app(config: &Config, tasks: Vec<Task>, cached: bool) -> Table {
             persist: true,
             with_diff: true,
             closing: None,
+            trees_for_done: None,
         },
     ))
 }
@@ -434,6 +460,7 @@ pub fn build_closing(config: &Config, tasks: Vec<Task>, name: &str) -> Table {
             persist: false,
             with_diff: false,
             closing: Some(name.into()),
+            trees_for_done: None,
         },
     ))
 }

@@ -67,17 +67,29 @@ pub fn write(text: &str) {
 }
 
 fn append(text: &str) -> std::io::Result<()> {
-    let dir = dir();
-    std::fs::create_dir_all(&dir)?;
+    append_to(&dir(), text, MAX_BYTES)
+}
+
+fn append_to(dir: &std::path::Path, text: &str, max_bytes: u64) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("berbr.log.lock"))?;
+    lock.lock()?;
     let path = dir.join("berbr.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_BYTES) {
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= max_bytes) {
         rotate(&path);
     }
+    let clean = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\\r")
+        .replace('\n', "\n    ");
     let line = format!(
-        "{} [{}] {}\n",
+        "{} [{}] {clean}\n",
         chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f%:z"),
         std::process::id(),
-        text.replace('\n', "\n    ")
     );
     std::fs::OpenOptions::new()
         .create(true)
@@ -130,7 +142,7 @@ pub fn finish(result: &Result<(), String>) {
     let Some(run) = RUN.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
-    if !run.logged && !debug_enabled() {
+    if !run.logged && !debug_enabled() && result.is_ok() {
         return;
     }
     let ms = run.start.elapsed().as_millis();
@@ -177,15 +189,79 @@ pub fn command(
     output
 }
 
+/// Writes bytes to stdout without panicking when a reader closes the pipe early.
+pub fn write_stdout(bytes: &[u8]) -> Result<bool, String> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Writes one line to stdout, ignoring `BrokenPipe` so closed pipes never panic.
+pub fn write_line(text: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    match out
+        .write_all(text.as_bytes())
+        .and_then(|()| out.write_all(b"\n"))
+    {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => false,
+        Err(_) => false,
+    }
+}
+
+#[macro_export]
+macro_rules! outln {
+    () => {{
+        let _ = $crate::log::write_line("");
+    }};
+    ($($arg:tt)*) => {{
+        let _ = $crate::log::write_line(&format!($($arg)*));
+    }};
+}
+
 /// The last `lines` lines of `path`, or why there are none.
 pub fn tail(path: &std::path::Path, lines: usize) -> String {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
             let all: Vec<&str> = text.lines().collect();
             all[all.len().saturating_sub(lines)..].join("\n")
         }
         Err(e) => format!("({e})"),
     }
+}
+
+/// The last `lines` lines across `path` and its rotated `.1`..`.{KEEP-1}` files.
+pub fn tail_rotated(path: &std::path::Path, lines: usize) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return tail(path, lines);
+    };
+    let mut collected: Vec<String> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    for n in 1..KEEP {
+        if collected.len() >= lines {
+            break;
+        }
+        let rotated = PathBuf::from(format!("{}.{n}", path.display()));
+        let Ok(older) = std::fs::read(&rotated) else {
+            break;
+        };
+        let older_text = String::from_utf8_lossy(&older);
+        let older_lines: Vec<&str> = older_text.lines().collect();
+        let need = lines - collected.len();
+        let mut prefix: Vec<String> = older_lines[older_lines.len().saturating_sub(need)..]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        prefix.append(&mut collected);
+        collected = prefix;
+    }
+    collected[collected.len().saturating_sub(lines)..].join("\n")
 }
 
 #[cfg(test)]
@@ -219,6 +295,15 @@ mod tests {
         assert_eq!(tail(&path, 2), "b\nc");
         assert_eq!(tail(&path, 10), "a\nb\nc");
         assert!(tail(&dir.join("missing"), 2).starts_with('('));
+        std::fs::write(dir.join("berbr.log.1"), b"older-1\nolder-\xff-2\n").unwrap();
+        std::fs::write(&path, "newest\n").unwrap();
+        let rotated = tail_rotated(&path, 3);
+        assert!(rotated.starts_with("older-1\nolder-"), "{rotated}");
+        assert!(rotated.ends_with("\nnewest"), "{rotated}");
+        append_to(&dir, "line\rwith\r\ncarriage", MAX_BYTES).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains('\r'), "{written:?}");
+        assert!(written.contains("line\\rwith\n    carriage"), "{written}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -228,5 +313,34 @@ mod tests {
         assert!(!flag(Some("".into())));
         assert!(!flag(Some("0".into())));
         assert!(flag(Some("1".into())));
+    }
+
+    #[test]
+    fn concurrent_append_and_rotation_preserves_full_rotated_files() {
+        let dir = crate::table::fixtures::temp_dir();
+        let max_bytes = 256;
+        // Multiple writers racing across the rotation boundary without holding the
+        // in-process mutex must still serialize via berbr.log.lock, never creating
+        // a 1-line rotated file.
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let dir = &dir;
+                scope.spawn(move || {
+                    for i in 0..25 {
+                        append_to(dir, &format!("worker-{worker}-entry-{i:02}"), max_bytes)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        for rotated in ["berbr.log.1", "berbr.log.2"] {
+            let meta = std::fs::metadata(dir.join(rotated)).unwrap();
+            assert!(
+                meta.len() >= max_bytes,
+                "{rotated} rotated prematurely at {} bytes (< {max_bytes})",
+                meta.len()
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

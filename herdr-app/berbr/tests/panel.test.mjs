@@ -3503,11 +3503,17 @@ test("the mod log keeps changes and failures, and snapshots only in debug", asyn
   state.fsFiles = new Map();
   setDebug(false);
   await logRun(["app-snapshot", "--cached"], {cwd:"/home/dev/demo", ms:5, code:0});
+  await logRun(["--project", "demo", "app-snapshot", "--cached"], {cwd:"/home/dev/demo", ms:5, code:0});
+  await logRun(["artifacts", "demo-1", "--list"], {cwd:"/home/dev/demo", ms:4, code:0});
+  await logRun(["settings"], {cwd:"/home/dev/demo", ms:3, code:0});
   assert.equal(state.fsFiles.get(logPath()), undefined);
+  await logRun(["settings", "--default-agent", "codex"], {cwd:"/home/dev/demo", ms:3, code:0});
+  await logRun(["artifacts", "demo-1", "--list"], {cwd:"/home/dev/demo", ms:4, code:1});
   await logRun(["done", "--tree", "demo", "--yes"], {cwd:"/home/dev/demo/gone", ms:7, code:1});
   await logRun(["app-snapshot"], {cwd:"/home/dev/demo/gone", ms:3, code:0, retried:{to:"/home/dev/demo"}});
   await logRun(["select", "Demo"], {ms:2, error:"cannot run zsh: No such file or directory (os error 2)"});
   let text = state.fsFiles.get(logPath());
+  assert.match(text, /berbr \["artifacts","demo-1","--list"\] in \/home\/dev\/demo exited 1 4ms/);
   assert.match(text, /berbr \["done","--tree","demo","--yes"\] in \/home\/dev\/demo\/gone exited 1 7ms/);
   assert.match(text, /its folder is gone; ran from \/home\/dev\/demo\) ok 3ms/);
   assert.match(text, /could not run: cannot run zsh/);
@@ -3516,6 +3522,8 @@ test("the mod log keeps changes and failures, and snapshots only in debug", asyn
   assert.match(state.fsFiles.get(logPath()), /app-snapshot","--cached"\] ok 5ms/);
   setDebug(false);
   await log("x".repeat(600 * 1024));
+  text = state.fsFiles.get(logPath());
+  assert.ok(text.length > 0 && text.length <= 512 * 1024, `single large line must not wipe log (len=${text.length})`);
   await log("newest");
   text = state.fsFiles.get(logPath());
   assert.ok(text.length <= 512 * 1024 && text.endsWith("newest\n"));
@@ -3547,6 +3555,73 @@ test("a snapshot terminated without output has a useful error in the completed l
   await assert.rejects(view.cli(["app-snapshot"]), /could not start process/);
   await log("Flush diagnostics");
   assert.match(state.fsFiles.get(logPath()), /could not run: could not start process/);
+});
+
+test("post-mutation berbr.refresh supersedes an in-flight pre-mutation snapshot", async () => {
+  const staleTree = {id:"tree:gone", kind:"tree", task:"demo-1", tree:"gone", cwd:"/home/dev/demo/.herdr/worktrees/gone", state:"active", children:[]};
+  const taskWithTree = {id:"task:demo-1", kind:"task", task:"demo-1", title:"Demo", state:"active", children:[staleTree]};
+  const taskWithoutTree = {id:"task:demo-1", kind:"task", task:"demo-1", title:"Demo", state:"active", children:[]};
+  const {view, cx, jobs} = setup({data:{project:"demo", projects:[{name:"demo", cwd:"/home/dev/demo"}], rows:[taskWithTree], warnings:[]}});
+  const pending = [];
+  view.cli = args => new Promise((resolve, reject) => pending.push({args, resolve, reject}));
+  view.refresh(cx, true);
+  assert.equal(view.loading, true);
+  const firstJob = jobs.pop();
+  const firstRun = firstJob(cx);
+  await Promise.resolve();
+  assert.equal(pending.length, 1);
+
+  // An overlay finishes `done --tree gone` and sends `berbr.refresh` while the pre-mutation snapshot is still running.
+  view.refresh(cx, true, false, {interrupt:true});
+  const secondJob = jobs.pop();
+  const secondRun = secondJob(cx);
+  await Promise.resolve();
+  assert.equal(pending.length, 2, "post-mutation refresh must start a fresh snapshot instead of being dropped or coalesced");
+
+  // Post-mutation snapshot arrives without the removed worktree.
+  pending[1].resolve(JSON.stringify({project:"demo", projects:[{name:"demo", cwd:"/home/dev/demo"}], rows:[taskWithoutTree], warnings:[]}));
+  await secondRun;
+  assert.equal(view.data.rows[0].children.length, 0);
+
+  // The earlier pre-mutation snapshot arrives late and must NOT bring the removed worktree back.
+  pending[0].resolve(JSON.stringify({project:"demo", projects:[{name:"demo", cwd:"/home/dev/demo"}], rows:[taskWithTree], warnings:[]}));
+  await firstRun;
+  assert.equal(view.data.rows[0].children.length, 0);
+});
+
+test("cross-space shell navigation, ghost worktree removal refresh, and hidden-window timer pause", async () => {
+  // 1. Cross-space shell navigation resolves the tab's space from `spaces()` (`PaneInfo` has no `.space` field).
+  const shellTree = {id:"tree:shell", kind:"tree", task:"demo-1", tree:"shell", cwd:"/home/dev/demo/.herdr/worktrees/shell", children:[]};
+  const {view, cx, timers} = setup({
+    data:{project:"demo", projects:[{name:"demo"}], rows:[{id:"task:demo-1", kind:"task", task:"demo-1", children:[shellTree]}], warnings:[]},
+    liveSpaces:[{id:"sp-other", name:"demo-1", tabs:[{id:"tb-shell", name:"shell"}]}],
+  });
+  state.panes = [{pane:"p-shell", terminal:"t-shell", tab:"tb-shell", cwd:"/home/dev/demo/.herdr/worktrees/shell"}];
+  view.navigateTree(shellTree, cx);
+  assert.deepEqual(state.calls, [
+    ["space.select", {id:"sp-other"}],
+    ["tab.select", {id:"tb-shell"}],
+    ["pane.focus", {terminal:"t-shell"}],
+  ]);
+
+  // 2. Hidden window skips background timer polling.
+  let cliCalls = 0;
+  view.cli = async () => { cliCalls++; return "{}"; };
+  state.window = {visible:false};
+  try {
+    for (const timer of timers) timer.fn(cx);
+    assert.equal(cliCalls, 0, "hidden window must pause background polls");
+  } finally {
+    state.window = null;
+  }
+
+  // 3. Removing an already-deleted ghost worktree refreshes the main panel and hides Delete anyway.
+  const dialog = setup({props:{form:"remove-tree", overlay:"remove-tree", tree:shellTree}});
+  dialog.view.cli = async () => { throw new Error("No worktree named /home/dev/demo/.herdr/worktrees/shell"); };
+  dialog.view.submitRemoveTree(dialog.cx);
+  await dialog.jobs.shift()(dialog.cx);
+  assert.ok(state.calls.some(call => call[0] === "berbr.refresh"), "ghost worktree error should refresh main panel");
+  assert.equal(byId(dialog.view.render(dialog.cx), "remove-tree-force"), undefined, "missing worktree should not offer Delete anyway");
 });
 
 test("a note from berbr's own folder opens in the default editor, not Obsidian", async () => {

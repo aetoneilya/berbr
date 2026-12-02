@@ -286,30 +286,30 @@ pub(in crate::cli) fn cli_context(
 
 fn print_context(value: Value, as_json: bool) -> Result<(), String> {
     if as_json {
-        println!("{value}");
+        crate::outln!("{value}");
     } else {
-        println!("context: {}", value["status"].as_str().unwrap_or("unknown"));
+        crate::outln!("context: {}", value["status"].as_str().unwrap_or("unknown"));
         if value["project"].is_null() {
             for project in value["project_candidates"].as_array().into_iter().flatten() {
-                println!("project candidate: {}", project.as_str().unwrap_or(""));
+                crate::outln!("project candidate: {}", project.as_str().unwrap_or(""));
             }
         }
         for field in ["project", "worktree", "branch", "brief"] {
             if let Some(s) = value[field].as_str() {
-                println!("{field}: {s}");
+                crate::outln!("{field}: {s}");
             }
         }
         if let Some(id) = value["task"]["id"].as_str() {
-            println!("task: {id}");
+            crate::outln!("task: {id}");
         } else {
             for task in value["candidates"].as_array().into_iter().flatten() {
-                println!(
+                crate::outln!(
                     "candidate: {}  {}",
                     task["id"].as_str().unwrap_or(""),
                     task["title"].as_str().unwrap_or("")
                 );
             }
-            println!("Choose -p <project> and --task <id>; task list --json lists local IDs.");
+            crate::outln!("Choose -p <project> and --task <id>; task list --json lists local IDs.");
         }
         for warning in value["warnings"].as_array().into_iter().flatten() {
             eprintln!("{}", warning.as_str().unwrap_or(""));

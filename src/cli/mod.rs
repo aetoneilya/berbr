@@ -10,7 +10,7 @@ use crate::config::{Config, choose_project, load_projects, project_of};
 use crate::vault::task::Task;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
-use std::io::{self, IsTerminal};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -352,6 +352,7 @@ pub fn run() -> Result<(), String> {
     if let Some(CliCommands::Logs { lines, path }) = cli.command {
         return logs(lines, path);
     }
+    crate::config::init_debug();
     crate::log::begin(cli.command.as_ref().is_some_and(changes));
     if matches!(cli.command, Some(CliCommands::PluginOpen)) {
         if let Err(err) = crate::metadata::start() {
@@ -381,7 +382,7 @@ pub fn run() -> Result<(), String> {
             cli.agent.unwrap_or(AgentKind::Codex),
             github,
         )?;
-        println!(
+        crate::outln!(
             "{}",
             serde_json::json!({"project":project.name,"cwd":project.repos.first().map(|r|&r.path)})
         );
@@ -396,7 +397,7 @@ pub fn run() -> Result<(), String> {
             if error.kind() == std::io::ErrorKind::NotFound
                 && matches!(cli.command, Some(CliCommands::AppSnapshot { .. })) =>
         {
-            println!(
+            crate::outln!(
                 "{}",
                 serde_json::json!({"version":3,"setup_required":true,"project":null,"projects":[],"rows":[],"warnings":[]})
             );
@@ -426,7 +427,7 @@ pub fn run() -> Result<(), String> {
         } else {
             projects[0].workflow.clone()
         };
-        println!(
+        crate::outln!(
             "{}",
             serde_json::json!({
                 "scope": "global", "agent": workflow.agent,
@@ -500,7 +501,9 @@ pub fn run() -> Result<(), String> {
         } => work::cli_open(&config, &path, shell, resume.as_deref(), role.as_deref()),
         CliCommands::Done(args) => work::cli_done(&config, args),
         CliCommands::Completions { shell } => {
-            generate(shell, &mut Cli::command(), "berbr", &mut io::stdout());
+            let mut buf = Vec::new();
+            generate(shell, &mut Cli::command(), "berbr", &mut buf);
+            crate::log::write_stdout(&buf)?;
             Ok(())
         }
         CliCommands::Tui {} | CliCommands::Logs { .. } | CliCommands::Migrate { .. } => {
@@ -530,19 +533,19 @@ fn changes(command: &CliCommands) -> bool {
         | CliCommands::Prepare { .. }
         | CliCommands::Note { .. }
         | CliCommands::Rename { .. }
-        | CliCommands::Artifacts { .. }
         | CliCommands::Review { .. }
         | CliCommands::Open { .. } => true,
+        CliCommands::Artifacts { list, .. } => !list,
         CliCommands::Done(args) => !args.dry_run,
         CliCommands::Task { command } => matches!(command, TaskCommand::Update { .. }),
         CliCommands::Migrate { dry_run } => !dry_run,
+        CliCommands::Status(args) => !args.no_write,
         CliCommands::Context { .. }
         | CliCommands::AppSnapshot { .. }
         | CliCommands::PluginOpen
         | CliCommands::PluginMetadataStart
         | CliCommands::PluginMetadata { .. }
         | CliCommands::Tui {}
-        | CliCommands::Status(_)
         | CliCommands::Logs { .. }
         | CliCommands::Completions { .. } => false,
     }
@@ -556,17 +559,25 @@ fn mod_log() -> PathBuf {
 }
 
 fn logs(lines: usize, path_only: bool) -> Result<(), String> {
-    let logs = [("berbr", crate::log::path()), ("Herdr.app mod", mod_log())];
-    for (i, (name, path)) in logs.iter().enumerate() {
+    let logs = [
+        ("berbr", crate::log::path(), true),
+        ("Herdr.app mod", mod_log(), false),
+    ];
+    for (i, (name, path, rotated)) in logs.iter().enumerate() {
         if path_only {
-            println!("{}", path.display());
+            crate::outln!("{}", path.display());
             continue;
         }
         if i > 0 {
-            println!();
+            crate::outln!();
         }
-        println!("== {name}: {}", path.display());
-        println!("{}", crate::log::tail(path, lines));
+        crate::outln!("== {name}: {}", path.display());
+        let text = if *rotated {
+            crate::log::tail_rotated(path, lines)
+        } else {
+            crate::log::tail(path, lines)
+        };
+        crate::outln!("{text}");
     }
     Ok(())
 }

@@ -390,7 +390,7 @@ fn load_with(
 ) -> (Vec<Task>, Vec<NoteError>) {
     let mut tasks = Vec::new();
     let mut errors = Vec::new();
-    let added = git_added(vault);
+    let mut added: Option<HashMap<PathBuf, String>> = None;
     for dir in &vault.task_dirs {
         for path in markdown_files(&vault.path.join(dir)) {
             match read(&path) {
@@ -402,9 +402,11 @@ fn load_with(
                         .note
                         .string("created")
                         .or_else(|| {
-                            path.strip_prefix(&vault.path)
-                                .ok()
-                                .and_then(|rel| added.get(rel).cloned())
+                            let rel = path.strip_prefix(&vault.path).ok()?;
+                            added
+                                .get_or_insert_with(|| git_added(vault))
+                                .get(rel)
+                                .cloned()
                         })
                         .or_else(|| birth_time(&path));
                     tasks.push(task);

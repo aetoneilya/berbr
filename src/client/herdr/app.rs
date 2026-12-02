@@ -11,6 +11,7 @@ type Answer = std::result::Result<Vec<Value>, String>;
 struct Inventory {
     spaces: Option<Answer>,
     agents: Option<Answer>,
+    tab_spaces: std::collections::HashMap<String, String>,
 }
 type Context = Arc<Mutex<Inventory>>;
 thread_local! { static CURRENT: RefCell<Option<Context>> = const { RefCell::new(None) }; }
@@ -46,9 +47,51 @@ pub(crate) fn inherit<R: Send>(f: impl FnOnce() -> R + Send) -> impl FnOnce() ->
 pub(super) fn invalidate() {
     CURRENT.with(|slot| {
         if let Some(cache) = slot.borrow().as_ref() {
-            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Inventory::default();
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.spaces = None;
+            cache.agents = None;
         }
     });
+}
+
+fn remember_tab_space(tab: &str, space: &str) {
+    if tab.is_empty() || space.is_empty() {
+        return;
+    }
+    CURRENT.with(|slot| {
+        if let Some(cache) = slot.borrow().as_ref() {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tab_spaces
+                .insert(tab.to_string(), space.to_string());
+        }
+    });
+}
+
+fn remembered_tab_space(tab: &str) -> Option<String> {
+    CURRENT.with(|slot| {
+        slot.borrow().as_ref().and_then(|cache| {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tab_spaces
+                .get(tab)
+                .cloned()
+        })
+    })
+}
+
+fn space_of_tab(tab_id: &str) -> Result<Option<String>> {
+    if let Some(space) = remembered_tab_space(tab_id) {
+        return Ok(Some(space));
+    }
+    for space in spaces()? {
+        if tabs(&space).any(|tab| text(tab, "id") == tab_id) {
+            return Ok(Some(text(&space, "id").to_string()));
+        }
+    }
+    Ok(None)
 }
 
 fn cached(agents: bool, fetch: impl FnOnce() -> Result<Vec<Value>>) -> Result<Vec<Value>> {
@@ -174,35 +217,65 @@ fn agents() -> Result<Vec<Value>> {
             })
             .collect();
         let jobs = match read("hc", &["ls", "--json"]) {
-            Ok(inventory) => with_child_agents(jobs, &inventory),
+            Ok(inventory) => with_child_agents(&spaces, jobs, &inventory),
             Err(_) => jobs,
         };
-        super::super::parallel(&jobs, 8, |(space, tab, term)| {
-            let address = text(term, "terminal");
-            let detail = read("hc", &["get", address, "--json"])?;
-            let sessions = open_codex_sessions(&detail, text(term, "app"));
-            Ok(json!({
-                "name": detail["labels"]["berbr.name"].as_str().or(detail["name"].as_str()),
-                "agent_status": term["status"].as_str().unwrap_or("unknown"), "cwd": detail["foreground"]["cwd"].as_str().or(detail["cwd"].as_str()),
-                "pane_id": address, "tab_id": tab["id"], "workspace_id": space["id"],
-                "agent": term["app"], "agent_session": session_arg(&detail).or_else(|| sessions.first().cloned()).map(|id| json!({"value":id})),
-                "session_aliases":sessions,
-                "created_ms":detail["created_ms"],
-                "role":terminal_role(&detail), "parent":detail["parent"],
-                "role_explicit":matches!(detail["labels"]["berbr.role"].as_str(), Some("primary" | "helper" | "reviewer" | "temporary")),
-                "has_pane":term["_berbr_child"] != true,
-                "berbr_task": detail["labels"]["berbr.task"]
-            }))
-        }).into_iter().zip(&jobs).filter_map(|(result, (_, _, term))| {
-            let result = result.unwrap_or_else(|| Err(HerdrError::NonZeroExit("hc detail read panicked".into())));
-            if term["_berbr_child"] == true && result.is_err() { None } else { Some(result) }
-        }).collect()
+        let details: Vec<_> = super::super::parallel(&jobs, 8, |(_, _, term)| {
+            read("hc", &["get", text(term, "terminal"), "--json"])
+        });
+        let codex_pids: Vec<u64> = details
+            .iter()
+            .zip(&jobs)
+            .filter_map(|(detail, (_, _, term))| {
+                if text(term, "app") != "codex" {
+                    return None;
+                }
+                detail.as_ref().and_then(|r| r.as_ref().ok())?["foreground"]["pid"].as_u64()
+            })
+            .collect();
+        let codex_sessions = open_codex_sessions_by_pid(&codex_pids);
+        details
+            .into_iter()
+            .zip(&jobs)
+            .filter_map(|(result, (space, tab, term))| {
+                let result = result.unwrap_or_else(|| {
+                    Err(HerdrError::NonZeroExit("hc detail read panicked".into()))
+                });
+                let detail = match result {
+                    Ok(detail) => detail,
+                    Err(_) if term["_berbr_child"] == true => return None,
+                    Err(err) => return Some(Err(err)),
+                };
+                let address = text(term, "terminal");
+                let sessions = if text(term, "app") == "codex" {
+                    detail["foreground"]["pid"]
+                        .as_u64()
+                        .and_then(|pid| codex_sessions.get(&pid).cloned())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Some(Ok(json!({
+                    "name": detail["labels"]["berbr.name"].as_str().or(detail["name"].as_str()),
+                    "agent_status": term["status"].as_str().unwrap_or("unknown"), "cwd": detail["foreground"]["cwd"].as_str().or(detail["cwd"].as_str()),
+                    "pane_id": address, "tab_id": tab["id"], "workspace_id": space["id"],
+                    "agent": term["app"], "agent_session": session_arg(&detail).or_else(|| sessions.first().cloned()).map(|id| json!({"value":id})),
+                    "session_aliases":sessions,
+                    "created_ms":detail["created_ms"],
+                    "role":terminal_role(&detail), "parent":detail["parent"],
+                    "role_explicit":matches!(detail["labels"]["berbr.role"].as_str(), Some("primary" | "helper" | "reviewer" | "temporary")),
+                    "has_pane":term["_berbr_child"] != true,
+                    "berbr_task": detail["labels"]["berbr.task"]
+                })))
+            })
+            .collect()
     })
 }
 
 /// Child terminals may have no pane of their own. Keep their real ancestry so
 /// sessions can be classified without using their title or agent name.
 fn with_child_agents(
+    spaces: &[Value],
     mut jobs: Vec<(Value, Value, Value)>,
     inventory: &Value,
 ) -> Vec<(Value, Value, Value)> {
@@ -215,31 +288,51 @@ fn with_child_agents(
             )
         })
         .collect();
+    for space in spaces {
+        for tab in tabs(space) {
+            for term in terminals(tab) {
+                let address = text(term, "terminal");
+                if !address.is_empty() {
+                    places
+                        .entry(address.to_string())
+                        .or_insert_with(|| (space.clone(), tab.clone()));
+                }
+            }
+        }
+    }
+    let mut listed: std::collections::HashSet<String> = jobs
+        .iter()
+        .map(|(_, _, term)| text(term, "terminal").to_string())
+        .collect();
     loop {
         let mut added = false;
         for child in inventory["terminals"].as_array().into_iter().flatten() {
             let address = text(child, "address");
-            if address.is_empty()
-                || places.contains_key(address)
-                || child["state"] != "live"
-                || !matches!(
-                    child["agent"].as_str(),
-                    Some("claude" | "claude-code" | "codex")
-                )
-            {
+            if address.is_empty() || child["state"] != "live" {
                 continue;
             }
             let Some((space, tab)) = places.get(text(child, "parent")).cloned() else {
                 continue;
             };
-            places.insert(address.into(), (space.clone(), tab.clone()));
-            jobs.push((
-                space,
-                tab,
-                json!({"terminal":address, "app":child["agent"],
-                "status":child["status"], "_berbr_child":true}),
-            ));
-            added = true;
+            if !places.contains_key(address) {
+                places.insert(address.into(), (space.clone(), tab.clone()));
+                added = true;
+            }
+            if !listed.contains(address)
+                && matches!(
+                    child["agent"].as_str(),
+                    Some("claude" | "claude-code" | "codex")
+                )
+            {
+                listed.insert(address.into());
+                jobs.push((
+                    space,
+                    tab,
+                    json!({"terminal":address, "app":child["agent"],
+                    "status":child["status"], "_berbr_child":true}),
+                ));
+                added = true;
+            }
         }
         if !added {
             return jobs;
@@ -289,29 +382,48 @@ fn session_arg(detail: &Value) -> Option<String> {
 
 /// Codex --no-daemon keeps its rollout files open. Compaction can change the
 /// rollout ID without restarting the terminal, so retain all runtime aliases.
-fn open_codex_sessions(detail: &Value, app: &str) -> Vec<String> {
+/// One batched `lsof` scan covers every live Codex PID in the snapshot.
+fn open_codex_sessions_by_pid(pids: &[u64]) -> std::collections::HashMap<u64, Vec<String>> {
     use std::io::{BufRead, Read};
-    if app != "codex" {
-        return vec![];
+    let mut unique: Vec<u64> = pids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.is_empty() {
+        return std::collections::HashMap::new();
     }
-    let Some(pid) = detail["foreground"]["pid"].as_u64() else {
-        return vec![];
-    };
-    let root = std::env::var_os("CODEX_HOME")
+    let Some(root) = std::env::var_os("CODEX_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
-        .map(|p| p.join("sessions"));
-    let Some(root) = root else {
-        return vec![];
-    };
-    let Ok(output) = Command::new("lsof")
-        .args(["-a", "-p", &pid.to_string(), "-Fn"])
-        .output()
+        .map(|p| p.join("sessions"))
     else {
-        return vec![];
+        return std::collections::HashMap::new();
     };
-    let mut ids = vec![];
+    let pid_arg = unique
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    // -n and -P disable reverse-DNS and port-name resolution on Codex's open
+    // network sockets; without them, slow or offline DNS stalls snapshots past
+    // Herdr.app's 30 s command timeout.
+    let Ok(output) = crate::log::command(
+        "lsof",
+        Command::new("lsof").args(["-n", "-P", "-a", "-p", &pid_arg, "-Fp", "-Fn"]),
+    ) else {
+        return std::collections::HashMap::new();
+    };
+    let mut by_pid: std::collections::HashMap<u64, Vec<String>> = std::collections::HashMap::new();
+    let mut file_id_cache: std::collections::HashMap<std::path::PathBuf, Option<String>> =
+        std::collections::HashMap::new();
+    let mut current_pid: Option<u64> = None;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(pid) = line.strip_prefix('p').and_then(|s| s.parse::<u64>().ok()) {
+            current_pid = Some(pid);
+            continue;
+        }
+        let Some(pid) = current_pid else {
+            continue;
+        };
         let Some(path) = line
             .strip_prefix('n')
             .map(std::path::Path::new)
@@ -321,30 +433,28 @@ fn open_codex_sessions(detail: &Value, app: &str) -> Vec<String> {
         else {
             continue;
         };
-        let Ok(file) = std::fs::File::open(path) else {
-            continue;
-        };
-        let mut first = String::new();
-        if std::io::BufReader::new(file)
-            .take(65_536)
-            .read_line(&mut first)
-            .is_err()
-        {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(&first) else {
-            continue;
-        };
-        if value["type"] != "session_meta" {
-            continue;
-        }
-        if let Some(id) = value["payload"]["id"].as_str()
-            && !ids.iter().any(|known| known == id)
-        {
-            ids.push(id.to_string());
+        let session_id = file_id_cache
+            .entry(path.to_path_buf())
+            .or_insert_with(|| {
+                let mut first = String::new();
+                std::io::BufReader::new(std::fs::File::open(path).ok()?)
+                    .take(65_536)
+                    .read_line(&mut first)
+                    .ok()?;
+                let value = serde_json::from_str::<Value>(&first).ok()?;
+                (value["type"] == "session_meta")
+                    .then(|| value["payload"]["id"].as_str().map(str::to_string))
+                    .flatten()
+            })
+            .clone();
+        if let Some(id) = session_id {
+            let ids = by_pid.entry(pid).or_default();
+            if !ids.iter().any(|known| known == &id) {
+                ids.push(id);
+            }
         }
     }
-    ids
+    by_pid
 }
 
 /// Where each space is now, as the app's sidebar sees it: the live folder of
@@ -373,9 +483,108 @@ pub(super) fn space_places() -> Result<Vec<(String, String, Option<String>)>> {
 
 pub(super) fn focus_known(space: &str, tab: &str, terminal: &str) -> Result<()> {
     act("space.select", json!({"id":space}))?;
-    act("tab.select", json!({"id":tab}))?;
+    if !tab.is_empty() {
+        act("tab.select", json!({"id":tab}))?;
+    }
     act("agent.focus", json!({"terminal":terminal}))?;
     Ok(())
+}
+
+pub(super) fn focus_pane(space: &str, tab: &str, terminal: &str) -> Result<()> {
+    act("space.select", json!({"id":space}))?;
+    if !tab.is_empty() {
+        act("tab.select", json!({"id":tab}))?;
+    }
+    act("pane.focus", json!({"terminal":terminal}))?;
+    Ok(())
+}
+
+/// Standalone spaces and dedicated tabs in Herdr App whose pane terminals all
+/// run inside `worktree` (including plain shells and tabs whose agent exited).
+pub(super) fn worktree_views_to_close(
+    worktree: &std::path::Path,
+    kept: Option<&str>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let Ok(spaces) = spaces() else {
+        return (Vec::new(), Vec::new());
+    };
+    let agent_cwds: std::collections::HashMap<String, String> = agents()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a["has_pane"] == true)
+        .filter_map(|a| {
+            Some((
+                a["pane_id"].as_str()?.to_string(),
+                a["cwd"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let target = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    let in_target = |dir: &str| {
+        if dir.is_empty() {
+            return false;
+        }
+        let path = std::path::Path::new(dir);
+        path.starts_with(worktree)
+            || path.starts_with(&target)
+            || path
+                .canonicalize()
+                .is_ok_and(|canon| canon.starts_with(&target))
+    };
+    let mut close_spaces = Vec::new();
+    let mut close_tabs = Vec::new();
+    for space in &spaces {
+        let space_id = text(space, "id");
+        if space_id.is_empty() || Some(space_id) == kept {
+            continue;
+        }
+        let space_tabs: Vec<&Value> = tabs(space).collect();
+        let mut owned_tabs = Vec::new();
+        let mut all_tabs_owned = true;
+        for tab in &space_tabs {
+            let tab_id = text(tab, "id");
+            let terms: Vec<&Value> = terminals(tab).collect();
+            if tab_id.is_empty() || terms.is_empty() {
+                all_tabs_owned = false;
+                continue;
+            }
+            let tab_owned = terms.iter().all(|term| {
+                let address = text(term, "terminal");
+                if let Some(cwd) = agent_cwds.get(address) {
+                    return in_target(cwd);
+                }
+                if !address.is_empty()
+                    && let Ok(detail) = read("hc", &["get", address, "--json"])
+                    && let Some(cwd) = detail["foreground"]["cwd"]
+                        .as_str()
+                        .or(detail["cwd"].as_str())
+                        .filter(|s| !s.is_empty())
+                {
+                    return in_target(cwd);
+                }
+                let fallback = text(tab, "folder");
+                if !fallback.is_empty() {
+                    in_target(fallback)
+                } else {
+                    false
+                }
+            });
+            if tab_owned {
+                owned_tabs.push(tab_id.to_string());
+            } else {
+                all_tabs_owned = false;
+            }
+        }
+        if in_target(text(space, "folder")) && all_tabs_owned {
+            close_spaces.push((space_id.to_string(), text(space, "name").to_string()));
+        } else {
+            close_tabs.extend(owned_tabs);
+        }
+    }
+    close_tabs.dedup();
+    (close_spaces, close_tabs)
 }
 
 fn agent(target: &str) -> Result<Value> {
@@ -484,6 +693,7 @@ pub(super) fn output(args: &[&str]) -> Result<Vec<u8>> {
                 "space.new",
                 json!({"name": arg(rest, "--label")?, "folder": arg(rest, "--cwd")?, "machine": ""}),
             )?;
+            remember_tab_space(text(&r, "tab"), text(&r, "space"));
             json!({"tab":{"tab_id": r["tab"]},"root_pane":{"pane_id": r["terminal"]}})
         }
         ["tab", "create", rest @ ..] => {
@@ -495,6 +705,7 @@ pub(super) fn output(args: &[&str]) -> Result<Vec<u8>> {
                 "tab.new",
                 json!({"space": space, "name": arg(rest, "--label")?, "folder": arg(rest, "--cwd")?}),
             )?;
+            remember_tab_space(text(&r, "tab"), space);
             json!({"tab":{"tab_id": r["tab"]},"root_pane":{"pane_id": r["terminal"]}})
         }
         ["pane", "split", rest @ ..] => {
@@ -568,7 +779,14 @@ pub(super) fn output(args: &[&str]) -> Result<Vec<u8>> {
             );
         }
         ["workspace", "focus", id] => act("space.select", json!({"id":id}))?,
-        ["tab", "focus", id] => act("tab.select", json!({"id":id}))?,
+        ["tab", "focus", id] => {
+            // `create` restores the caller's space for background launches, and
+            // `tab.select` alone does not switch spaces in Herdr App.
+            if let Some(space) = space_of_tab(id)? {
+                act("space.select", json!({"id": space}))?;
+            }
+            act("tab.select", json!({"id":id}))?
+        }
         ["workspace", "rename", id, label] => act("space.rename", json!({"id":id,"name":label}))?,
         ["tab", "rename", id, label] => act("tab.rename", json!({"id":id,"name":label}))?,
         ["workspace", "close", id] => act("space.close", json!({"id":id,"confirmed":true}))?,
@@ -700,7 +918,7 @@ mod inventory_tests {
             {"address":"child","parent":"root","state":"live","agent":"claude-code","status":"working"},
             {"address":"unrelated","parent":"other","state":"live","agent":"codex"},
             {"address":"finished","parent":"root","state":"finished","agent":"codex"}]});
-        let jobs = super::with_child_agents(jobs, &all);
+        let jobs = super::with_child_agents(&[], jobs, &all);
         assert_eq!(jobs.len(), 3);
         assert_eq!(jobs[1].2["terminal"], "child");
         assert_eq!(jobs[2].2["terminal"], "grandchild");

@@ -114,14 +114,15 @@ impl Cache {
             return;
         }
         let path = Cache::path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(json) = serde_json::to_vec(&self.entries) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(tmp, path);
-            }
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(json) = serde_json::to_vec(&self.entries)
+            && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
+            && std::io::Write::write_all(&mut tmp, &json).is_ok()
+        {
+            let _ = tmp.persist(path);
         }
     }
 
@@ -133,8 +134,7 @@ impl Cache {
     }
 
     fn session(&mut self, file: &Path, kind: AgentKind) -> Option<Session> {
-        let mut input = std::fs::File::open(file).ok()?;
-        let meta = input.metadata().ok()?;
+        let meta = std::fs::metadata(file).ok()?;
         let created_ms = meta
             .created()
             .ok()
@@ -167,6 +167,7 @@ impl Cache {
                 .session(kind, mtime / 1_000_000_000)
                 .map(with_birth);
         }
+        let mut input = std::fs::File::open(file).ok()?;
         let previous = self.entries.remove(&key).filter(|entry| {
             entry.identity == file_id
                 && len > entry.len

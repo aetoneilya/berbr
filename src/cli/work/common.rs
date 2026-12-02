@@ -31,7 +31,7 @@ pub(crate) struct Terminal;
 
 impl Ui for Terminal {
     fn say(&mut self, line: String) {
-        println!("{line}");
+        crate::outln!("{line}");
     }
 
     fn pick(&mut self, prompt: &str, items: &[String]) -> Result<usize, String> {
@@ -401,6 +401,40 @@ pub(super) fn tree_table(config: &Config, online: bool) -> Result<Table, String>
     Ok(table::build(config, crate::cli::load(config)?, online))
 }
 
+pub(super) fn normalize_target_path(target: &str) -> Option<PathBuf> {
+    let trimmed = target.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = crate::config::expand_home(std::path::Path::new(trimmed));
+    if expanded.is_absolute() {
+        Some(expanded)
+    } else if target.contains('/') || target == "." || target == ".." {
+        std::env::current_dir().ok().map(|cwd| cwd.join(expanded))
+    } else {
+        None
+    }
+}
+
+pub(super) fn tree_matches_target(wt: &worktree::Worktree, target: &str) -> bool {
+    if wt.name() == target
+        || wt.branch.as_deref() == Some(target)
+        || wt.path.to_str() == Some(target)
+    {
+        return true;
+    }
+    let Some(candidate) = normalize_target_path(target) else {
+        return false;
+    };
+    if wt.path == candidate {
+        return true;
+    }
+    match (wt.path.canonicalize(), candidate.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// A worktree by name or branch, otherwise the one containing the cwd, otherwise
 /// a picker. Index into `table.trees`.
 pub(super) fn resolve_tree(
@@ -414,11 +448,7 @@ pub(super) fn resolve_tree(
         let matches: Vec<_> = trees
             .iter()
             .enumerate()
-            .filter(|(_, t)| {
-                t.wt.name() == name
-                    || t.wt.branch.as_deref() == Some(name.as_str())
-                    || t.wt.path.to_str() == Some(name.as_str())
-            })
+            .filter(|(_, t)| tree_matches_target(&t.wt, &name))
             .map(|(i, _)| i)
             .collect();
         return match matches.as_slice() {

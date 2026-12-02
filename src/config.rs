@@ -351,6 +351,20 @@ fn default_config_path(base: &Path) -> PathBuf {
     }
 }
 
+/// Enables `debug = true` from `config.toml` before `log::begin` records the command.
+pub fn init_debug() {
+    #[derive(serde::Deserialize, Default)]
+    struct DebugFlag {
+        #[serde(default)]
+        debug: bool,
+    }
+    if let Ok(contents) = fs::read_to_string(config_path())
+        && let Ok(file) = toml::from_str::<DebugFlag>(&contents)
+    {
+        crate::log::set_debug(file.debug);
+    }
+}
+
 /// Every configured project, in the file's order.
 pub fn load_projects() -> Result<Vec<Config>, ConfigError> {
     let config_path = config_path();

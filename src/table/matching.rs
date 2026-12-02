@@ -174,6 +174,11 @@ pub fn assemble(inputs: Inputs) -> Table {
 
     // a ticket on a task's worktree or MR is that task's, listed in the note or not
     owned.extend(rows.iter().flat_map(|r| r.tickets().cloned()));
+    let canonical_owned: Vec<String> = owned
+        .iter()
+        .filter_map(|key| tickets.get(key).map(|t| t.key.clone()))
+        .collect();
+    owned.extend(canonical_owned);
     let mut loose_keys: Vec<String> = Vec::new();
     let mut push_key = |key: &String| {
         if !owned.contains(key) && !loose_keys.contains(key) {

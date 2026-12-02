@@ -114,6 +114,9 @@ pub fn current_branch(path: &Path) -> Result<String> {
 }
 
 pub fn changed_files(path: &Path) -> Result<usize> {
+    if !path.exists() {
+        return Ok(0);
+    }
     let output = git_output(path, &["--no-optional-locks", "status", "--porcelain"])?;
     Ok(output.lines().filter(|l| !l.is_empty()).count())
 }
@@ -202,6 +205,7 @@ fn shortstat(path: &Path, args: &[&str]) -> Result<Diff> {
             .arg("-C")
             .arg(path)
             .args([
+                "--no-optional-locks",
                 "--literal-pathspecs",
                 "diff",
                 "--shortstat",
@@ -271,19 +275,34 @@ pub fn rename_branch(path: &Path, from: &str, to: &str) -> Result<()> {
 /// check is skipped here. Anything unusual (a locked worktree, another
 /// filesystem, an odd `.git` file) is left to `git worktree remove`.
 pub fn remove_worktree(repo: &Path, worktree: &Path, force: bool) -> Result<()> {
-    if let Some((admin, trash)) = trash_target(repo, worktree, force)
+    let removed = if !worktree.exists() {
+        if force && let Some(path) = worktree.to_str() {
+            let _ = git_output(repo, &["worktree", "remove", "--force", "--force", path]);
+        }
+        git_output(repo, &["worktree", "prune"]).map(|_| ())
+    } else if let Some((admin, trash)) = trash_target(repo, worktree, force)
         && std::fs::create_dir_all(trash.parent().unwrap_or(&trash)).is_ok()
         && std::fs::rename(worktree, &trash).is_ok()
     {
-        if std::fs::remove_dir_all(&admin).is_err() {
-            // its folder is gone: prune drops the entry
-            let _ = git_output(repo, &["worktree", "prune"]);
+        if force {
+            let _ = std::fs::remove_file(admin.join("locked"));
         }
+        let cleaned = if std::fs::remove_dir_all(&admin).is_err() {
+            // its folder is gone: prune drops the entry
+            git_output(repo, &["worktree", "prune"]).map(|_| ())
+        } else {
+            Ok(())
+        };
         delete_in_background(&trash);
         sweep_trash(trash.parent().unwrap_or(&trash));
-        return Ok(());
+        cleaned
+    } else {
+        git_remove_worktree(repo, worktree, force)
+    };
+    if removed.is_ok() {
+        release_reservation_for_path(worktree);
     }
-    git_remove_worktree(repo, worktree, force)
+    removed
 }
 
 /// Deletes what an interrupted `rm -rf` left in the trash: entries stamped over
@@ -541,6 +560,42 @@ pub fn reserve_exact_name(main: &Path, directory: &Path, name: &str, task: &str)
     Ok(())
 }
 
+/// Remove a pending name reservation once its worktree directory exists, failed
+/// before creation, or was removed.
+pub fn release_reservation(main: &Path, directory: &Path, name: &str) {
+    if validate_name(name).is_err() || validate_directory(directory).is_err() {
+        return;
+    }
+    for root in worktree_roots(main, directory) {
+        let _ = std::fs::remove_file(root.join(".berbr-reservations").join(name));
+    }
+}
+
+/// Remove any pending name reservations owned by `task` once the task closes.
+pub fn release_task_reservations(main: &Path, directory: &Path, task: &str) {
+    if validate_directory(directory).is_err() {
+        return;
+    }
+    for root in worktree_roots(main, directory) {
+        let Ok(entries) = std::fs::read_dir(root.join(".berbr-reservations")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if std::fs::read_to_string(&path).is_ok_and(|owner| owner.trim() == task) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn release_reservation_for_path(worktree: &Path) {
+    let (Some(parent), Some(name)) = (worktree.parent(), worktree.file_name()) else {
+        return;
+    };
+    let _ = std::fs::remove_file(parent.join(".berbr-reservations").join(name));
+}
+
 /// How to create a checkout under the configured directory on `branch`: an
 /// existing local or remote branch is checked out, otherwise the branch is
 /// created from a freshly fetched origin/HEAD.
@@ -653,6 +708,7 @@ pub fn create_worktree(main: &Path, directory: &Path, name: &str, branch: &str) 
             .to_vec(),
     };
     add_worktree(main, &plan, false)?;
+    release_reservation(main, directory, name);
     copy_worktree_includes(main, &dir);
     Ok(dir)
 }
@@ -679,6 +735,7 @@ pub fn create_new_worktree(
         let _ = fetch(main, remote_branch);
     }
     add_worktree(main, &plan, false)?;
+    release_reservation(main, directory, name);
     copy_worktree_includes(main, &dir);
     Ok(dir)
 }
@@ -730,11 +787,13 @@ pub struct Refs {
 
 impl Refs {
     pub fn read(main: &Path) -> Result<Self> {
+        // Only local branches ever query committerdate (`Refs::time`); skipping it on
+        // remote refs avoids inflating thousands of origin/* commit objects from packfiles.
         let text = git_output(
             main,
             &[
                 "for-each-ref",
-                "--format=%(refname)%00%(objectname)%00%(committerdate:unix)%00%(symref)",
+                "--format=%(refname)%00%(objectname)%00%(if:equals=refs/heads)%(refname:rstrip=-2)%(then)%(committerdate:unix)%(end)%00%(symref)",
                 "refs/heads",
                 "refs/remotes/origin",
             ],
@@ -901,6 +960,50 @@ mod reservation_tests {
         });
         assert_eq!(names.len(), 8);
         assert!(names.contains("shared-slug"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn creating_and_removing_worktree_releases_name_reservation() {
+        let root = crate::table::fixtures::temp_dir();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-qm", "init"]);
+        let dir = Path::new(DEFAULT_DIRECTORY);
+        reserve_exact_name(&root, dir, "reusable", "demo-1").unwrap();
+        let marker = root.join(dir).join(".berbr-reservations/reusable");
+        assert!(marker.exists());
+        let wt = create_new_worktree(&root, dir, "reusable", "reusable-branch").unwrap();
+        assert!(
+            !marker.exists(),
+            "reservation should be cleared once checkout exists"
+        );
+        // Legacy reservation files left behind before this fix are also cleared on remove.
+        std::fs::write(&marker, "demo-1").unwrap();
+        remove_worktree(&root, &wt, true).unwrap();
+        assert!(
+            !marker.exists(),
+            "reservation should be cleared on worktree removal"
+        );
+        reserve_exact_name(&root, dir, "reusable", "demo-2").unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -57,6 +57,7 @@ impl GitHub {
             .default_headers(headers)
             .user_agent("berbr")
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| e.to_string())?;

@@ -48,11 +48,15 @@ impl RemoteCache {
             mrs: &'a [Mr],
         }
         let path = RemoteCache::path(project);
-        let tmp = path.with_extension("json.tmp");
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(dir);
         if let Ok(json) = serde_json::to_vec(&Ref { tickets, mrs })
-            && std::fs::write(&tmp, json).is_ok()
+            && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
+            && std::io::Write::write_all(&mut tmp, &json).is_ok()
         {
-            let _ = std::fs::rename(tmp, path);
+            let _ = tmp.persist(path);
         }
     }
 }
@@ -63,6 +67,9 @@ pub(super) struct Options {
     pub persist: bool,
     pub with_diff: bool,
     pub closing: Option<String>,
+    /// `done --tree` / `done --merged`: check git status/refs on the target
+    /// worktrees and skip Jira, MR reviews, Herdr inventory and transcripts.
+    pub trees_for_done: Option<Option<PathBuf>>,
 }
 
 struct Repository {
@@ -104,7 +111,14 @@ fn repositories(config: &Config, refs: bool) -> (Vec<Repository>, Vec<String>) {
             })
         })();
         match result {
-            Ok(repo) => found.push(repo),
+            Ok(repo) => {
+                if !found
+                    .iter()
+                    .any(|existing: &Repository| existing.main == repo.main)
+                {
+                    found.push(repo);
+                }
+            }
             Err(e) => warnings.push(format!("Git {}: {e}", repo.path.display())),
         }
     }
@@ -174,8 +188,13 @@ pub(super) fn fetch(config: &Config, tasks: Vec<Task>, options: Options) -> Inpu
         persist,
         with_diff,
         closing,
+        trees_for_done,
     } = options;
-    let (repos, repository_warnings) = repositories(config, online || with_diff);
+    let trees_only_mode = trees_for_done.is_some();
+    let target_tree_paths: Option<HashSet<PathBuf>> =
+        trees_for_done.flatten().map(|path| HashSet::from([path]));
+    let with_tree_status = online || trees_only_mode;
+    let (repos, repository_warnings) = repositories(config, with_tree_status || with_diff);
     let _operation = herdr::operation();
     let mut roots: Vec<_> = repos
         .iter()
@@ -212,8 +231,9 @@ pub(super) fn fetch(config: &Config, tasks: Vec<Task>, options: Options) -> Inpu
                 .flatten();
             ClosingScope::new(task, &raw_trees, space.map(|s| s.workspace_id.as_str()))
         });
-    // a project without Jira or GitLab asks them nothing, as offline
-    let jira = (online && config.jira.is_some()).then(|| config.jira_client());
+    // a project without Jira or GitLab asks them nothing, as offline;
+    // `done --tree` / `done --merged` never inspect tickets either
+    let jira = (online && !trees_only_mode && config.jira.is_some()).then(|| config.jira_client());
     let gitlab = config
         .gitlab
         .as_ref()
@@ -222,7 +242,7 @@ pub(super) fn fetch(config: &Config, tasks: Vec<Task>, options: Options) -> Inpu
     // Jira answers in about a second, so every ticket query starts at once: mine,
     // the keys of open tasks and worktree branches, and those of open MRs as soon
     // as GitLab lists them
-    let known: Vec<String> = if online {
+    let known: Vec<String> = if online && !trees_only_mode {
         trace::time("known keys", || {
             closing
                 .as_ref()
@@ -231,6 +251,10 @@ pub(super) fn fetch(config: &Config, tasks: Vec<Task>, options: Options) -> Inpu
     } else {
         Vec::new()
     };
+    let status_scope = closing
+        .as_ref()
+        .map(|scope| &scope.paths)
+        .or(target_tree_paths.as_ref());
     let (mine, by_key, mrs, trees, herdr, github) = std::thread::scope(|scope| {
         let github = scope.spawn(|| {
             fetch_github(
@@ -239,7 +263,7 @@ pub(super) fn fetch(config: &Config, tasks: Vec<Task>, options: Options) -> Inpu
                 &known,
                 online,
                 cached,
-                persist,
+                persist && !trees_only_mode,
                 closing.as_ref(),
             )
         });
@@ -265,19 +289,19 @@ pub(super) fn fetch(config: &Config, tasks: Vec<Task>, options: Options) -> Inpu
                 jira.as_ref(),
                 &known,
                 closing.as_ref(),
+                !trees_only_mode,
             ),
             None => Ok((Vec::new(), Ok(HashMap::new()))),
         });
         let herdr = scope.spawn(herdr::inherit(move || {
-            early_herdr.unwrap_or_else(|| trace::time("herdr", live_herdr))
+            if trees_only_mode {
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                early_herdr.unwrap_or_else(|| trace::time("herdr", live_herdr))
+            }
         }));
         let trees = trace::time("git: worktrees", || {
-            collect_trees(
-                &repos,
-                online,
-                with_diff,
-                closing.as_ref().map(|scope| &scope.paths),
-            )
+            collect_trees(&repos, with_tree_status, with_diff, status_scope)
         });
         (
             joined(mine, "the fetch"),
@@ -314,12 +338,17 @@ pub(super) fn fetch(config: &Config, tasks: Vec<Task>, options: Options) -> Inpu
     };
     // Jira references in GitHub PRs follow the same contract as GitLab MR keys.
     // Only newly discovered keys need this extra batch after the parallel fetch.
-    let github_jira_keys: Vec<_> = github
+    let mut github_jira_keys = Vec::new();
+    for key in github
         .1
         .iter()
-        .flat_map(|m| m.keys.clone())
+        .flat_map(|m| m.keys.iter())
         .filter(|key| crate::client::issue::github_parts(key).is_none() && !known.contains(key))
-        .collect();
+    {
+        if !github_jira_keys.contains(key) {
+            github_jira_keys.push(key.clone());
+        }
+    }
     let by_key = match &jira {
         Some(Ok(client)) => by_key.and_then(|mut tickets| {
             tickets.extend(fetch_new_jira_tickets(
@@ -339,7 +368,7 @@ pub(super) fn fetch(config: &Config, tasks: Vec<Task>, options: Options) -> Inpu
         .flatten();
     let (mut tickets, jira) = or_cached(
         "Jira",
-        online.then_some(tickets),
+        (online && !trees_only_mode).then_some(tickets),
         cache.as_mut().map(|c| std::mem::take(&mut c.tickets)),
         &mut warnings,
     );
@@ -349,7 +378,7 @@ pub(super) fn fetch(config: &Config, tasks: Vec<Task>, options: Options) -> Inpu
         cache.map(|c| c.mrs),
         &mut warnings,
     );
-    if complete && persist {
+    if complete && persist && !trees_only_mode {
         RemoteCache::save(&config.name, &tickets, &mrs);
     }
 
@@ -359,11 +388,15 @@ pub(super) fn fetch(config: &Config, tasks: Vec<Task>, options: Options) -> Inpu
     mrs.extend(github_mrs);
     warnings.extend(github_warnings);
 
-    let sessions = early_sessions.unwrap_or_else(|| {
-        trace::time("sessions", || {
-            load_sessions(&roots, &mains, &trees, &tasks, persist)
+    let sessions = if trees_only_mode {
+        HashMap::new()
+    } else {
+        early_sessions.unwrap_or_else(|| {
+            trace::time("sessions", || {
+                load_sessions(&roots, &mains, &trees, &tasks, persist)
+            })
         })
-    });
+    };
     Inputs {
         mains,
         tasks,
@@ -485,9 +518,15 @@ fn branch_keys(project: Option<&str>, branch: Option<&str>) -> Vec<String> {
 /// `mine` goes last: the same ticket fetched by key is not marked as mine.
 fn all_tickets(mine: Tickets, by_key: Tickets, of_mrs: Tickets) -> Tickets {
     let mine = mine?;
+    let mine_keys: HashSet<String> = mine.keys().cloned().collect();
     let mut tickets = by_key?;
     tickets.extend(of_mrs?);
     tickets.extend(mine);
+    for ticket in tickets.values_mut() {
+        if mine_keys.contains(&ticket.key) {
+            ticket.mine = true;
+        }
+    }
     Ok(tickets)
 }
 
@@ -609,12 +648,16 @@ fn fetch_my_tickets(jira: &JiraClient, keys: Option<&[String]>) -> Tickets {
 /// The tickets of `keys` that exist; keys Jira does not know are left out, but a
 /// query that fails otherwise fails them all.
 fn fetch_tickets_by_key(jira: &JiraClient, keys: &[String]) -> Tickets {
-    let keys: Vec<String> = keys
+    let mut unique = Vec::with_capacity(keys.len());
+    for key in keys
         .iter()
         .filter(|k| crate::client::issue::github_parts(k).is_none())
-        .cloned()
-        .collect();
-    let keys = keys.as_slice();
+    {
+        if !unique.contains(key) {
+            unique.push(key.clone());
+        }
+    }
+    let keys = unique.as_slice();
     let mut tickets = HashMap::new();
     for chunk in keys.chunks(100) {
         let jql = format!("key in ({})", chunk.join(","));
@@ -624,34 +667,56 @@ fn fetch_tickets_by_key(jira: &JiraClient, keys: &[String]) -> Tickets {
             // key, all at once — but not when Jira is down, that would wait out
             // every key
             Err(err) if err.bad_request() => {
-                parallel(chunk, REQUESTS, |key| existing(jira.get_issue_by_key(key)))
-                    .into_iter()
-                    .map(|r| r.unwrap_or_else(|| Err("a Jira request panicked".to_string())))
-                    .collect::<Result<Vec<_>, _>>()?
+                let fetched = parallel(chunk, REQUESTS, |key| existing(jira.get_issue_by_key(key)));
+                for (key, result) in chunk.iter().zip(fetched) {
+                    let result =
+                        result.unwrap_or_else(|| Err("a Jira request panicked".to_string()));
+                    match result? {
+                        Some(issue) => {
+                            if issue.key != *key {
+                                tickets.insert(key.clone(), Ticket::from_issue(&issue, false));
+                            }
+                            tickets.insert(issue.key.clone(), Ticket::from_issue(&issue, false));
+                        }
+                        None => {
+                            return Err(format!(
+                                "incomplete Jira data: {key} was not returned or is inaccessible"
+                            ));
+                        }
+                    }
+                }
+                continue;
             }
-            .into_iter()
-            .flatten()
-            .collect(),
             Err(err) => return Err(err.to_string()),
         };
-        let mut issues = issues;
-        for key in chunk
-            .iter()
-            .filter(|key| !issues.iter().any(|i| &i.key == *key))
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            match existing(jira.get_issue_by_key(&key))? {
-                Some(issue) => issues.push(issue),
-                None => {
-                    return Err(format!(
-                        "incomplete Jira data: {key} was not returned or is inaccessible"
-                    ));
-                }
-            }
-        }
         for issue in &issues {
             tickets.insert(issue.key.clone(), Ticket::from_issue(issue, false));
+        }
+        let missing: Vec<String> = chunk
+            .iter()
+            .filter(|key| !tickets.contains_key(*key))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            let fetched = parallel(&missing, REQUESTS, |key| {
+                existing(jira.get_issue_by_key(key))
+            });
+            for (key, result) in missing.into_iter().zip(fetched) {
+                let result = result.unwrap_or_else(|| Err("a Jira request panicked".to_string()));
+                match result? {
+                    Some(issue) => {
+                        if issue.key != key {
+                            tickets.insert(key, Ticket::from_issue(&issue, false));
+                        }
+                        tickets.insert(issue.key.clone(), Ticket::from_issue(&issue, false));
+                    }
+                    None => {
+                        return Err(format!(
+                            "incomplete Jira data: {key} was not returned or is inaccessible"
+                        ));
+                    }
+                }
+            }
         }
     }
     require_known_keys(keys, &tickets)?;
@@ -679,7 +744,14 @@ fn require_known_keys(keys: &[String], tickets: &HashMap<String, Ticket>) -> Res
 fn fetch_new_jira_tickets(jira: &JiraClient, keys: &[String], closing: bool) -> Tickets {
     let mut tickets = fetch_tickets_by_key(jira, keys)?;
     if closing {
-        tickets.extend(fetch_my_tickets(jira, Some(keys))?);
+        let mine = fetch_my_tickets(jira, Some(keys))?;
+        let mine_keys: HashSet<String> = mine.keys().cloned().collect();
+        tickets.extend(mine);
+        for ticket in tickets.values_mut() {
+            if mine_keys.contains(&ticket.key) {
+                ticket.mine = true;
+            }
+        }
     }
     Ok(tickets)
 }
@@ -702,6 +774,7 @@ fn fetch_mrs(
     jira: Option<&Result<JiraClient, String>>,
     known: &[String],
     closing: Option<&ClosingScope>,
+    with_reviews: bool,
 ) -> Result<(Vec<Mr>, Tickets), String> {
     let mut projects: Vec<_> = config
         .repos
@@ -737,6 +810,24 @@ fn fetch_mrs(
                     .map(|mr| Mr::new(mr, project)),
             );
         }
+        // When not scoping to a closing task, open MR reviews can run immediately
+        // while the 90-day recent MR history is still loading in the background.
+        if with_reviews && closing.is_none() {
+            let jobs: Vec<_> = found
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.opened())
+                .map(|(i, _)| i)
+                .collect();
+            let reviews = parallel(&jobs, REQUESTS, |&i| {
+                gitlab.mr_review(&found[i].project, found[i].mr.iid())
+            });
+            for (i, result) in jobs.into_iter().zip(reviews) {
+                if let Some(Ok(review)) = result {
+                    found[i].review = Some(review);
+                }
+            }
+        }
         for mr in joined(recent, "GitLab MR listing")? {
             if !found
                 .iter()
@@ -759,26 +850,27 @@ fn fetch_mrs(
             Some(Ok(jira)) => fetch_new_jira_tickets(jira, &keys, closing.is_some()),
             _ => Ok(HashMap::new()),
         });
-        let jobs: Vec<_> = found
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.opened())
-            .map(|(i, _)| i)
-            .collect();
-        let reviews = parallel(&jobs, REQUESTS, |&i| {
-            gitlab.mr_review(&found[i].project, found[i].mr.iid())
-        });
-        for (i, result) in jobs.into_iter().zip(reviews) {
-            match result.unwrap_or_else(|| Err("GitLab review request panicked".into())) {
-                Ok(review) => found[i].review = Some(review),
-                Err(error) if closing.is_some() => {
-                    return Err(format!(
-                        "{} !{}: incomplete review: {error}",
-                        found[i].project,
-                        found[i].mr.iid()
-                    ));
+        if with_reviews && closing.is_some() {
+            let jobs: Vec<_> = found
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.opened())
+                .map(|(i, _)| i)
+                .collect();
+            let reviews = parallel(&jobs, REQUESTS, |&i| {
+                gitlab.mr_review(&found[i].project, found[i].mr.iid())
+            });
+            for (i, result) in jobs.into_iter().zip(reviews) {
+                match result.unwrap_or_else(|| Err("GitLab review request panicked".into())) {
+                    Ok(review) => found[i].review = Some(review),
+                    Err(error) => {
+                        return Err(format!(
+                            "{} !{}: incomplete review: {error}",
+                            found[i].project,
+                            found[i].mr.iid()
+                        ));
+                    }
                 }
-                Err(_) => {}
             }
         }
         Ok((found, joined(tickets, "Jira MR keys")))
@@ -821,48 +913,50 @@ fn inspect_tree(
     with_changes: bool,
     with_diff: bool,
 ) -> Tree {
-    std::thread::scope(|scope| {
-        let diff = (with_diff && wt.branch.is_some())
-            .then(|| scope.spawn(|| worktree::diff(&wt.path, repo.default.as_deref()?).ok()));
-        let started = std::time::Instant::now();
-        let changes = with_changes
-            .then(|| worktree::changed_files(&wt.path).ok())
-            .flatten();
-        let stale_index = with_changes && started.elapsed() >= STALE_STATUS;
-        let unpushed = with_status
-            .then(|| {
-                repo.refs
-                    .as_ref()?
-                    .unpushed(&wt.path, wt.branch.as_deref()?)
-                    .ok()
-            })
-            .flatten();
-        let head = if unpushed.is_some_and(|n| n > 0) {
+    let started = std::time::Instant::now();
+    let changes = with_changes
+        .then(|| worktree::changed_files(&wt.path).ok())
+        .flatten();
+    let changes_stale = with_changes && started.elapsed() >= STALE_STATUS;
+    let diff_started = std::time::Instant::now();
+    let diff = (with_diff && wt.branch.is_some())
+        .then(|| worktree::diff(&wt.path, repo.default.as_deref()?).ok())
+        .flatten();
+    let diff_stale = with_diff && wt.branch.is_some() && diff_started.elapsed() >= STALE_STATUS;
+    let stale_index = changes_stale || diff_stale;
+    let unpushed = with_status
+        .then(|| {
             repo.refs
-                .as_ref()
-                .and_then(|r| r.head(wt.branch.as_deref()?))
-        } else {
-            None
-        };
-        let last_commit = with_status
-            .then(|| repo.refs.as_ref()?.time(wt.branch.as_deref()?))
-            .flatten();
-        Tree {
-            repo: repo.main.clone(),
-            project: repo.project.clone(),
-            wt: wt.clone(),
-            keys: branch_keys(repo.project.as_deref(), wt.branch.as_deref()),
-            changes,
-            unpushed,
-            head,
-            last_commit,
-            diff: diff.and_then(|h| h.join().ok()).flatten(),
-            agents: Vec::new(),
-            mr: None,
-            finished: false,
-            stale_index,
-        }
-    })
+                .as_ref()?
+                .unpushed(&repo.main, wt.branch.as_deref()?)
+                .ok()
+        })
+        .flatten();
+    let head = if unpushed.is_some_and(|n| n > 0) {
+        repo.refs
+            .as_ref()
+            .and_then(|r| r.head(wt.branch.as_deref()?))
+    } else {
+        None
+    };
+    let last_commit = with_status
+        .then(|| repo.refs.as_ref()?.time(wt.branch.as_deref()?))
+        .flatten();
+    Tree {
+        repo: repo.main.clone(),
+        project: repo.project.clone(),
+        wt: wt.clone(),
+        keys: branch_keys(repo.project.as_deref(), wt.branch.as_deref()),
+        changes,
+        unpushed,
+        head,
+        last_commit,
+        diff,
+        agents: Vec::new(),
+        mr: None,
+        finished: false,
+        stale_index,
+    }
 }
 
 /// A lock-free `git status` this slow means the index's stat data is stale: it
@@ -1035,6 +1129,37 @@ mod completeness_tests {
             tickets.insert(key.clone(), ticket(key, Category::Done, true));
         }
         assert!(require_known_keys(&keys, &tickets).is_ok());
+    }
+
+    #[test]
+    fn moved_jira_ticket_and_duplicate_keys_satisfy_completeness() {
+        let moved = serde_json::json!({
+            "key": "DEMO-2",
+            "fields": {
+                "summary": "Moved issue",
+                "created": "2026-11-01T00:00:00Z",
+                "status": {"name": "Open", "statusCategory": {"key": "new"}}
+            }
+        });
+        let page = serde_json::json!({"startAt": 0, "total": 1, "issues": [moved.clone()]});
+        let (base, server) =
+            crate::client::test_http::serve(vec![(200, "", page), (200, "", moved)]);
+        let client = JiraClient::fixture(base);
+        let keys = vec![
+            "OLD-1".to_string(),
+            "OLD-1".to_string(),
+            "DEMO-2".to_string(),
+        ];
+        let found = fetch_tickets_by_key(&client, &keys).expect("moved issue should resolve");
+        assert!(found.contains_key("OLD-1"));
+        assert!(found.contains_key("DEMO-2"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].contains("OLD-1%2CDEMO-2") || requests[0].contains("OLD-1,DEMO-2"),
+            "duplicate keys must be deduplicated in JQL: {}",
+            requests[0]
+        );
     }
 }
 

@@ -21,13 +21,14 @@ pub(in crate::cli) fn cli_start(config: &Config, args: StartArgs) -> Result<(), 
 
 pub(crate) fn start(config: &Config, args: StartArgs, ui: &mut dyn Ui) -> Result<(), String> {
     let _operation = crate::client::herdr::operation();
-    start_with(config, load(config)?, args, ui)
+    start_with(config, load(config)?, args, None, ui)
 }
 
 fn start_with(
     config: &Config,
     tasks: Vec<Task>,
     mut args: StartArgs,
+    mut prefetched: Option<Issue>,
     ui: &mut dyn Ui,
 ) -> Result<(), String> {
     if let Some(name) = &args.name {
@@ -96,7 +97,7 @@ fn start_with(
             tickets: keys,
             ..args
         };
-        return start_with(config, tasks, args, ui);
+        return start_with(config, tasks, args, Some(issue), ui);
     }
 
     if let Some(i) = existing {
@@ -183,8 +184,10 @@ fn start_with(
     let issue = keys
         .first()
         .map(|key| {
-            github_issues
-                .remove(key)
+            prefetched
+                .take()
+                .filter(|issue| issue.key == *key)
+                .or_else(|| github_issues.remove(key))
                 .map(Ok)
                 .unwrap_or_else(|| fetch_issue(config, key))
         })
@@ -327,7 +330,10 @@ fn add_with(
         .iter()
         .map(|&i| (table.tree(i).repo.clone(), table.tree(i).wt.clone()))
         .collect();
+    let discovered = table.tasks[row].found_tickets.clone();
     let mut task = table.tasks.swap_remove(row).task;
+    let known_in_task =
+        |key: &str| task.tickets.iter().any(|t| t == key) || discovered.iter().any(|t| t == key);
     if let Some(key) = &key
         && task.tickets.contains(key)
         && name.is_none()
@@ -338,11 +344,24 @@ fn add_with(
             task.name
         ));
     }
-    let issue = key
+    let issue = match key
         .as_deref()
         .filter(|key| config.jira.is_some() || crate::client::issue::github_parts(key).is_some())
-        .map(|key| fetch_issue(config, key))
-        .transpose()?;
+    {
+        Some(key) if known_in_task(key) && (name.is_some() || in_tree.is_some()) => {
+            // The ticket is already attached to this task and the checkout name is
+            // explicit, so issue metadata is optional brief context only.
+            match fetch_issue(config, key) {
+                Ok(issue) => Some(issue),
+                Err(error) => {
+                    eprintln!("  ! {key}: {error}; continuing without issue details");
+                    None
+                }
+            }
+        }
+        Some(key) => Some(fetch_issue(config, key)?),
+        None => None,
+    };
     let main = match &in_tree {
         Some(existing) => {
             let matches: Vec<_> = owned
@@ -411,8 +430,14 @@ fn add_with(
     if !existing {
         worktree::reserve_exact_name(&main, &config.workflow.worktree_dir, &wt_name, &task.name)
             .map_err(err)?;
-        worktree::create_new_worktree(&main, &config.workflow.worktree_dir, &wt_name, &branch)
-            .map_err(err)?;
+        if let Err(error) =
+            worktree::create_new_worktree(&main, &config.workflow.worktree_dir, &wt_name, &branch)
+        {
+            if !tree.exists() {
+                worktree::release_reservation(&main, &config.workflow.worktree_dir, &wt_name);
+            }
+            return Err(err(error));
+        }
     }
     // GitHub branches use issue-N rather than the full provider-qualified key,
     // so local context cannot recover their ownership from the branch alone.

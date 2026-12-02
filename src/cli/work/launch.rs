@@ -143,16 +143,25 @@ pub(super) fn open_work(
     open: Open,
     ui: &mut dyn Ui,
 ) -> Result<(), String> {
+    let release_on_err = |e: String| {
+        worktree::release_reservation(main, &open.directory, name);
+        e
+    };
     let directory = open.directory.clone();
-    worktree::validate_name(name).map_err(err)?;
-    worktree::validate_directory(&directory).map_err(err)?;
+    worktree::validate_name(name)
+        .map_err(err)
+        .map_err(release_on_err)?;
+    worktree::validate_directory(&directory)
+        .map_err(err)
+        .map_err(release_on_err)?;
     if worktree::existing_worktree(main, &directory, name)
-        .map_err(err)?
+        .map_err(err)
+        .map_err(release_on_err)?
         .is_some()
     {
-        return Err(format!(
+        return Err(release_on_err(format!(
             "worktree {name} already exists; select the owning task to resume it"
-        ));
+        )));
     }
     let Open {
         agent,
@@ -162,8 +171,10 @@ pub(super) fn open_work(
         ..
     } = open;
     {
-        let _lock = crate::vault::lock().map_err(err)?;
-        let mut note = crate::vault::note::Note::read(&task.note.path).map_err(err)?;
+        let _lock = crate::vault::lock().map_err(err).map_err(release_on_err)?;
+        let mut note = crate::vault::note::Note::read(&task.note.path)
+            .map_err(err)
+            .map_err(release_on_err)?;
         let mut names = note.strings("worktrees");
         let reference = worktree::worktree_dir(main, &directory, name)
             .to_string_lossy()
@@ -171,7 +182,7 @@ pub(super) fn open_work(
         if !names.contains(&reference) {
             names.push(reference);
             note.set("worktrees", super::common::list(&names));
-            note.save().map_err(err)?;
+            note.save().map_err(err).map_err(release_on_err)?;
         }
     }
     let (space, note) = (
@@ -302,7 +313,7 @@ pub(in crate::cli) fn cli_prepare(spec_path: &Path) -> Result<(), String> {
         ));
     }
     {
-        println!("{} ({})", dir.display(), spec.branch);
+        crate::outln!("{} ({})", dir.display(), spec.branch);
         let plan = progress::step("worktree plan", || {
             worktree::plan_worktree(&spec.main, &spec.directory, &spec.name, &spec.branch)
         })?;
@@ -318,16 +329,17 @@ pub(in crate::cli) fn cli_prepare(spec_path: &Path) -> Result<(), String> {
         progress::loud_step("git worktree add", || {
             worktree::add_worktree(&spec.main, &plan, true)
         })?;
+        worktree::release_reservation(&spec.main, &spec.directory, &spec.name);
         worktree::copy_worktree_includes(&spec.main, &dir);
     }
     worktree::ensure_excluded(&spec.main, &spec.directory).map_err(err)?;
     let brief = write_brief(&dir, &spec.brief)?;
     let _ = std::fs::remove_file(spec_path);
     let Some(agent) = &spec.agent else {
-        println!("ready in {:.0} s", started.elapsed().as_secs_f64());
+        crate::outln!("ready in {:.0} s", started.elapsed().as_secs_f64());
         return Ok(());
     };
-    println!(
+    crate::outln!(
         "ready in {:.0} s, starting {}",
         started.elapsed().as_secs_f64(),
         spec.kind
@@ -672,8 +684,70 @@ pub(super) fn live_agents() -> Vec<herdr::Agent> {
     herdr::list_agents().unwrap_or_default()
 }
 
+/// Herdr spaces or tabs running inside a worktree, snapshotted before the
+/// directory is renamed to trash (macOS updates live process cwds on rename)
+/// and closed last so `berbr` never kills its own pane mid-operation.
+#[derive(Default)]
+pub(super) struct HerdrViewsToClose {
+    workspaces: Vec<(String, String)>,
+    tabs: Vec<String>,
+}
+
+impl HerdrViewsToClose {
+    pub(super) fn close(self, say: &mut dyn FnMut(String)) {
+        for (id, label) in self.workspaces {
+            if let Err(err) = herdr::close_workspace(&id) {
+                say(format!("can't close workspace {label}: {err}"));
+            }
+        }
+        for tab in self.tabs {
+            if let Err(err) = herdr::close_tab(&tab) {
+                say(format!("can't close tab {tab}: {err}"));
+            }
+        }
+    }
+}
+
+pub(super) fn plan_herdr_views_outside(path: &Path, kept: Option<&str>) -> HerdrViewsToClose {
+    if !herdr::available() {
+        return HerdrViewsToClose::default();
+    }
+    if let Some((workspaces, tabs)) = herdr::app_worktree_views_to_close(path, kept) {
+        return HerdrViewsToClose { workspaces, tabs };
+    }
+    let path_str = path.to_string_lossy();
+    let workspaces = herdr::list_workspaces().unwrap_or_default();
+    let own: Vec<_> = workspaces
+        .into_iter()
+        .filter(|ws| Some(ws.workspace_id.as_str()) != kept)
+        .filter(|ws| {
+            ws.worktree
+                .as_ref()
+                .is_some_and(|wt| wt.checkout_path == path_str)
+        })
+        .map(|ws| (ws.workspace_id, ws.label))
+        .collect();
+    if !own.is_empty() {
+        return HerdrViewsToClose {
+            workspaces: own,
+            tabs: Vec::new(),
+        };
+    }
+    let mut tabs: Vec<String> = live_agents()
+        .into_iter()
+        .filter(|a| a.occupies_pane() && a.runs_in(path) && Some(a.workspace_id.as_str()) != kept)
+        .map(|a| a.tab_id)
+        .collect();
+    tabs.dedup();
+    HerdrViewsToClose {
+        workspaces: Vec::new(),
+        tabs,
+    }
+}
+
 /// Closes what herdr shows of a removed worktree: its own workspace, otherwise
-/// the tabs whose agents work in it. Failures go to `say`.
+/// the tabs whose terminals work in it. Failures go to `say`.
+#[allow(dead_code)]
 pub(super) fn close_herdr_views(path: &Path, say: &mut dyn FnMut(String)) {
     close_herdr_views_outside(path, None, say);
 }
@@ -685,42 +759,7 @@ pub(super) fn close_herdr_views_outside(
     kept: Option<&str>,
     say: &mut dyn FnMut(String),
 ) {
-    if !herdr::available() {
-        return;
-    }
-    let path_str = path.to_string_lossy();
-    let workspaces = herdr::list_workspaces().unwrap_or_default();
-    let own: Vec<_> = workspaces
-        .iter()
-        .filter(|ws| Some(ws.workspace_id.as_str()) != kept)
-        .filter(|ws| {
-            ws.worktree
-                .as_ref()
-                .is_some_and(|wt| wt.checkout_path == path_str)
-        })
-        .collect();
-
-    if !own.is_empty() {
-        for ws in own {
-            if let Err(err) = herdr::close_workspace(&ws.workspace_id) {
-                say(format!("can't close workspace {}: {err}", ws.label));
-            }
-        }
-        return;
-    }
-
-    // a tab in the task's workspace: close the tabs whose agents work in the worktree
-    let mut tabs: Vec<String> = live_agents()
-        .into_iter()
-        .filter(|a| a.occupies_pane() && a.runs_in(path) && Some(a.workspace_id.as_str()) != kept)
-        .map(|a| a.tab_id)
-        .collect();
-    tabs.dedup();
-    for tab in tabs {
-        if let Err(err) = herdr::close_tab(&tab) {
-            say(format!("can't close tab {tab}: {err}"));
-        }
-    }
+    plan_herdr_views_outside(path, kept).close(say);
 }
 
 #[cfg(test)]

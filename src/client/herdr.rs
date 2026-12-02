@@ -293,10 +293,21 @@ pub fn label_role(pane: &str, role: &str) -> Result<()> {
 pub fn focus_pane(space: &str, pane: &str) -> Result<()> {
     if app::enabled() {
         let tab = app::tab_of(pane)?.unwrap_or_default();
-        return app::focus_known(space, &tab, pane);
+        return app::focus_pane(space, &tab, pane);
     }
     run_herdr(&["workspace", "focus", space])?;
     run_herdr(&["agent", "focus", pane]).map(|_| ())
+}
+
+pub(crate) type WorktreeViews = (Vec<(String, String)>, Vec<String>);
+
+/// Standalone spaces and dedicated tabs in Herdr App whose terminals all run
+/// inside `worktree`; `None` outside Herdr App.
+pub(crate) fn app_worktree_views_to_close(
+    worktree: &Path,
+    kept: Option<&str>,
+) -> Option<WorktreeViews> {
+    app::enabled().then(|| app::worktree_views_to_close(worktree, kept))
 }
 
 /// Closes a pane and ends its terminal.

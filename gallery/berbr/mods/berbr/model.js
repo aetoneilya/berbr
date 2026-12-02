@@ -359,7 +359,7 @@ export function focusedTree(rows, cwd) {
 }
 
 // Navigation only. Snapshot agent rows identify candidates, never prove liveness.
-export function treeFocusTarget(tree, liveAgents = [], livePanes = []) {
+export function treeFocusTarget(tree, liveAgents = [], livePanes = [], liveSpaces = []) {
   const path = String(tree.cwd || treeMarks(tree).path || "").replace(/\/+$/, "");
   const inside = cwd => Boolean(path && cwd && (cwd === path || cwd.startsWith(path + "/")));
   const children = walk(tree.children).filter(row => row.kind === "agent" && row.terminal);
@@ -373,7 +373,9 @@ export function treeFocusTarget(tree, liveAgents = [], livePanes = []) {
   if (agent) return {agent:true, terminal:agent.address || agent.pane};
   const pane = livePanes.filter(pane => pane.terminal && !helpers.has(pane.terminal) && !helpers.has(pane.pane) && inside(pane.cwd))
     .sort((a, b) => Number(b.focused) - Number(a.focused))[0];
-  return pane ? {agent:false, terminal:pane.terminal, tab:pane.tab} : null;
+  if (!pane) return null;
+  const space = pane.space ?? liveSpaces.find(s => s.tabs?.some(t => t.id === pane.tab))?.id;
+  return {agent:false, terminal:pane.terminal, tab:pane.tab, ...(space ? {space} : {})};
 }
 
 export function jumpItems(data, liveAgents = []) {

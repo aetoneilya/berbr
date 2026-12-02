@@ -111,6 +111,7 @@ impl JiraClient {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let client = Client::builder()
             .default_headers(headers)
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(5))
             .build()?;
         Ok(JiraClient {

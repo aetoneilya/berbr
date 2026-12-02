@@ -19,7 +19,7 @@ pub(in crate::cli) fn cli_detach(config: &Config, key: &str, target: &str) -> Re
     let _lock = crate::vault::lock().map_err(err)?;
     let mut task = tool_task(config, Some(target))?;
     task.detach_ticket(&key).map_err(err)?;
-    println!("{key} removed from \"{}\"", task.name);
+    crate::outln!("{key} removed from \"{}\"", task.name);
     Ok(())
 }
 
@@ -40,12 +40,12 @@ pub(in crate::cli) fn cli_artifacts(
     if list {
         let directory = directory.unwrap_or_else(|| Path::new(""));
         let entries = crate::artifacts::list(&root, directory)?;
-        println!(
+        crate::outln!(
             "{}",
             serde_json::json!({"project":config.name, "task":task.name, "path":root, "directory":directory, "entries":entries})
         );
     } else {
-        println!("{}", root.display());
+        crate::outln!("{}", root.display());
     }
     Ok(())
 }
@@ -60,7 +60,7 @@ pub(in crate::cli) fn cli_task(config: &Config, command: TaskCommand) -> Result<
             .map(|e| format!("skipped {e}"))
             .collect();
         if json {
-            println!(
+            crate::outln!(
                 "{}",
                 serde_json::json!({
                     "version": 1, "project": config.name,
@@ -72,11 +72,13 @@ pub(in crate::cli) fn cli_task(config: &Config, command: TaskCommand) -> Result<
             );
         } else {
             for task in tasks {
-                println!(
+                if !crate::log::write_line(&format!(
                     "{}{}",
                     task.display_name(),
                     if task.done { " [done]" } else { "" }
-                );
+                )) {
+                    break;
+                }
             }
             for warning in warnings {
                 eprintln!("{warning}");
@@ -115,7 +117,7 @@ pub(in crate::cli) fn cli_task(config: &Config, command: TaskCommand) -> Result<
             name_work_after_title(config, &task, &mut |line| eprintln!("{line}"));
         }
     }
-    println!(
+    crate::outln!(
         "{}",
         serde_json::json!({
             "id": task.name,
@@ -295,22 +297,22 @@ pub(in crate::cli) fn cli_rename(
     let identities = load(config)?;
     let matched = crate::vault::task::task_space_in(&task, &spaces, &identities)?;
     task = update_context(task, Some(title), None, false)?;
-    println!(
+    crate::outln!(
         "note: {} — title: {}",
         task.note.path.display(),
         task.space_name()
     );
     if let Some(space) = matched {
         herdr::rename_workspace(&space.workspace_id, &task.space_name()).map_err(err)?;
-        println!("space: {} — {}", space.workspace_id, task.space_name());
+        crate::outln!("space: {} — {}", space.workspace_id, task.space_name());
     }
     if let Some(label) = tab {
         match herdr::caller_tab().map_err(err)? {
             Some(id) => {
                 herdr::rename_tab(&id, &label).map_err(err)?;
-                println!("tab: {id} — {label}");
+                crate::outln!("tab: {id} — {label}");
             }
-            None => println!("tab: skipped — cannot determine the calling terminal's tab"),
+            None => crate::outln!("tab: skipped — cannot determine the calling terminal's tab"),
         }
     }
     Ok(())
@@ -425,7 +427,7 @@ pub(in crate::cli) fn cli_note(
         task.note.append_agent_note(&line);
         match task.note.save() {
             Ok(_) => {
-                println!("written to \"{}\"", task.name);
+                crate::outln!("written to \"{}\"", task.name);
                 return Ok(());
             }
             Err(NoteError::Changed(_)) => continue,

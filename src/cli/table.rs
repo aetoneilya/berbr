@@ -192,7 +192,7 @@ fn print_status(table: &Table, tag: Option<&str>, all: bool) {
     }
 
     if rows.is_empty() {
-        println!("{}", paint("no active work", Tone::Dim));
+        crate::outln!("{}", paint("no active work", Tone::Dim));
     } else {
         let header = ["", "", "MR", "AGENT"].map(|h| Cell::styled(h, Tone::Dim));
         print_rows(std::iter::once(&header).chain(&rows));
@@ -232,7 +232,7 @@ fn print_status(table: &Table, tag: Option<&str>, all: bool) {
         ));
     }
     if !footer.is_empty() {
-        println!("\n{}", footer.join("\n"));
+        crate::outln!("\n{}", footer.join("\n"));
     }
 }
 
@@ -252,7 +252,9 @@ fn print_rows<'a, const N: usize>(rows: impl Iterator<Item = &'a [Cell; N]> + Cl
                 line.push_str(&" ".repeat(pad + 2));
             }
         }
-        println!("{}", line.trim_end());
+        if !crate::log::write_line(line.trim_end()) {
+            break;
+        }
     }
 }
 
@@ -441,7 +443,7 @@ fn print_notes(table: &Table, updated: &[String]) {
         ));
     }
     if !out.is_empty() {
-        println!("\n{}", out.join("\n"));
+        crate::outln!("\n{}", out.join("\n"));
     }
 }
 

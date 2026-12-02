@@ -2599,7 +2599,18 @@ fn changes_are_logged_with_their_failure_and_reads_only_in_debug() {
     };
     let log = || fs::read_to_string(logs.join("berbr.log")).unwrap_or_default();
     run(&["app-snapshot", "--cached"], false);
-    assert_eq!(log(), "", "a read is not logged without debug");
+    run(&["artifacts", "test-0", "--list"], false);
+    assert_eq!(log(), "", "reads are not logged without debug");
+    assert!(
+        !run(&["artifacts", "missing-task", "--list"], false)
+            .status
+            .success()
+    );
+    assert!(
+        log().contains(r#"failed "#) && log().contains("missing-task"),
+        "failed reads are still logged: {}",
+        log()
+    );
     assert!(
         !run(&["rename", "missing-task", "New title"], false)
             .status
@@ -2760,6 +2771,90 @@ fn task_worktree_shell_uses_its_task_space_even_when_the_first_terminal_is_elsew
         !calls
             .iter()
             .any(|c| c[0] == "herdr-app" && c[1][1] == "space.new")
+    );
+    let focus_calls: Vec<(&str, &str)> = calls
+        .iter()
+        .filter(|c| c[0] == "herdr-app" && c[1][0] == "do")
+        .filter_map(|c| Some((c[1][1].as_str()?, c[1][2].as_str()?)))
+        .collect();
+    let select_space = focus_calls
+        .iter()
+        .rposition(|(cmd, arg)| *cmd == "space.select" && arg.contains("sp-local"))
+        .expect("focus_tab should switch to the tab's space");
+    let select_tab = focus_calls
+        .iter()
+        .rposition(|(cmd, arg)| *cmd == "tab.select" && arg.contains("tb-created"))
+        .expect("focus_tab should select the created tab");
+    assert!(
+        select_space < select_tab,
+        "space.select must precede tab.select: {focus_calls:?}"
+    );
+}
+
+#[test]
+fn add_with_existing_ticket_and_explicit_name_works_without_jira_token() {
+    let f = Fixture::new();
+    fs::write(
+        f.root.join("config.toml"),
+        format!(
+            "[vault]\npath = {:?}\n[[project]]\nname = \"test\"\ntask_dirs = [\"tasks\"]\njira = {{ host = \"http://127.0.0.1:1\", project = \"DEMO\", issue_type = \"Task\" }}\n[[project.repo]]\npath = {:?}\n",
+            f.root.join("vault"),
+            f.root.join("repo")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.root.join("vault/tasks/test-0.md"),
+        "---\nid: test-0\ntitle: Demo\ntickets:\n  - DEMO-1\n---\nTask body\n",
+    )
+    .unwrap();
+
+    // Existing ticket + explicit --name succeeds without JIRA_TOKEN and keeps the ticket in branch name.
+    let ok = f
+        .command()
+        .env_remove("JIRA_TOKEN")
+        .args(["add", "test-0", "DEMO-1", "--name", "follow-up", "--bg"])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let wt = f.root.join("repo/.herdr/worktrees/follow-up");
+    assert!(wt.exists(), "worktree should be created");
+    assert_eq!(
+        f.git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "DEMO-1-follow-up"
+    );
+
+    // Brand-new ticket still requires Jira validation.
+    let new_key = f
+        .command()
+        .env_remove("JIRA_TOKEN")
+        .args(["add", "test-0", "DEMO-2", "--name", "other-branch", "--bg"])
+        .output()
+        .unwrap();
+    assert!(!new_key.status.success());
+    assert!(
+        String::from_utf8_lossy(&new_key.stderr).contains("JIRA_TOKEN is not set"),
+        "{}",
+        String::from_utf8_lossy(&new_key.stderr)
+    );
+
+    // Missing --tree target fails fast with "No worktree named" without hitting Jira/GitLab.
+    let missing = f
+        .command()
+        .env_remove("JIRA_TOKEN")
+        .args(["done", "--tree", "already-removed", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("No worktree named already-removed"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
     );
 }
 
@@ -3550,4 +3645,226 @@ fn detach_is_local_preserves_note_and_never_closes_the_ticket() {
         .unwrap();
     assert!(!out.status.success());
     assert_eq!(fs::read_to_string(&path).unwrap(), note);
+}
+
+#[test]
+fn broken_stdout_pipe_exits_cleanly_without_panicking() {
+    let f = Fixture::new();
+    let logs = f.root.join("logs");
+    for args in [
+        vec!["app-snapshot", "--cached"],
+        vec!["completions", "zsh"],
+        vec!["task", "list", "--json"],
+    ] {
+        let mut child = f
+            .command()
+            .env("BERBR_LOG_DIR", &logs)
+            .args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Close the read end immediately so writing to stdout triggers EPIPE.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("panicked"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let log = fs::read_to_string(logs.join("berbr.log")).unwrap_or_default();
+    assert!(
+        !log.contains("panic"),
+        "unexpected panic in berbr.log: {log}"
+    );
+}
+
+#[test]
+fn config_debug_flag_logs_read_start_and_logs_command_reads_rotated_files() {
+    let f = Fixture::new();
+    let logs = f.root.join("logs");
+    let config = f.root.join("config.toml");
+    fs::write(
+        &config,
+        format!("debug = true\n{}", fs::read_to_string(&config).unwrap()),
+    )
+    .unwrap();
+    let out = f
+        .command()
+        .env("BERBR_LOG_DIR", &logs)
+        .env_remove("BERBR_DEBUG")
+        .args(["app-snapshot", "--cached"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = fs::read_to_string(logs.join("berbr.log")).unwrap();
+    assert!(
+        text.contains(r#"start ["app-snapshot", "--cached"]"#) && text.contains(r#"ok "#),
+        "config debug = true must log both start and ok: {text}"
+    );
+    fs::rename(logs.join("berbr.log"), logs.join("berbr.log.1")).unwrap();
+    fs::write(logs.join("berbr.log"), "newest-line\n").unwrap();
+    let shown = f
+        .command()
+        .env("BERBR_LOG_DIR", &logs)
+        .args(["logs", "-n", "5"])
+        .output()
+        .unwrap();
+    assert!(shown.status.success());
+    let stdout = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        stdout.contains("app-snapshot") && stdout.contains("newest-line"),
+        "berbr logs should include rotated lines: {stdout}"
+    );
+}
+
+#[test]
+fn done_tree_closes_shell_tabs_standalone_spaces_and_skips_unreachable_remotes_when_forced() {
+    let f = Fixture::new();
+    let repo = f.root.join("repo");
+    fs::write(
+        f.root.join("config.toml"),
+        format!(
+            "[vault]\npath = {:?}\n[[project]]\nname = \"test\"\ntask_dirs = [\"tasks\"]\njira = {{ host = \"http://127.0.0.1:1\", project = \"DEMO\", issue_type = \"Task\" }}\ngitlab = {{ host = \"http://127.0.0.1:1\", project = \"demo/repo\" }}\n[[project.repo]]\npath = {:?}\n",
+            f.root.join("vault"),
+            repo
+        ),
+    )
+    .unwrap();
+    let shell_tree = repo.join(".herdr/worktrees/shell-only");
+    let loose_tree = repo.join(".herdr/worktrees/loose-space");
+    f.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "DEMO-1-shell-only",
+            shell_tree.to_str().unwrap(),
+        ],
+    );
+    f.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "DEMO-2-loose-space",
+            loose_tree.to_str().unwrap(),
+        ],
+    );
+    fs::write(
+        f.root.join("bin/herdr-app"),
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+r=Path(os.environ['BERBR_TEST_ROOT']); a=sys.argv[1:]
+with (r/'calls.jsonl').open('a') as fp: fp.write(json.dumps(['herdr-app',a])+'\n')
+if a==['ls']:
+ print(json.dumps({{'spaces':[
+  {{'id':'sp-task','name':'test-0','folder':{repo:?},'machine':None,'tabs':[
+   {{'id':'tb-keep','name':'main','folder':{repo:?},'terminals':[{{'terminal':'t-main','pane':'p-main','app':'codex','status':'idle'}}]}},
+   {{'id':'tb-shell','name':'shell','folder':{shell:?},'terminals':[{{'terminal':'t-shell','pane':'p-shell','app':None,'status':None}}]}}
+  ]}},
+  {{'id':'sp-loose','name':'DEMO-2-loose-space','folder':{loose:?},'machine':None,'tabs':[
+   {{'id':'tb-loose','name':'shell','folder':{loose:?},'terminals':[{{'terminal':'t-loose','pane':'p-loose','app':None,'status':None}}]}}
+  ]}}
+ ]}}))
+else:
+ print(json.dumps({{'ok':True}}))
+"#,
+            repo = repo,
+            shell = shell_tree,
+            loose = loose_tree
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.root.join("bin/hc"),
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+r=Path(os.environ['BERBR_TEST_ROOT']); a=sys.argv[1:]
+with (r/'calls.jsonl').open('a') as fp: fp.write(json.dumps(['hc',a])+'\n')
+if a[:1]==['ls']: print(json.dumps({{'terminals':[]}}))
+elif a[:1]==['get']:
+ cwd = {shell:?} if a[1]=='t-shell' else ({loose:?} if a[1]=='t-loose' else {repo:?})
+ print(json.dumps({{'address':a[1],'cwd':cwd,'foreground':{{'name':'zsh','cwd':cwd}},'labels':{{}}}}))
+else: print(json.dumps({{}}))
+"#,
+            repo = repo,
+            shell = shell_tree,
+            loose = loose_tree
+        ),
+    )
+    .unwrap();
+
+    // Trailing slash on path + --force skips unreachable Jira/GitLab and closes the shell tab only.
+    let out = f
+        .command()
+        .env("JIRA_TOKEN", "dummy")
+        .env("GITLAB_TOKEN", "dummy")
+        .args([
+            "done",
+            "--tree",
+            &format!("{}/", shell_tree.display()),
+            "--force",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!shell_tree.exists());
+    let calls = f.calls();
+    assert!(
+        calls.iter().any(|c| c[0] == "herdr-app"
+            && c[1][0] == "do"
+            && c[1][1] == "tab.close"
+            && c[1][2].as_str().unwrap().contains("tb-shell")),
+        "shell tab in removed worktree must be closed: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c[0] == "herdr-app"
+            && c[1][0] == "do"
+            && c[1][1] == "tab.close"
+            && c[1][2].as_str().unwrap().contains("tb-keep")),
+        "sibling tab in main checkout must stay open: {calls:?}"
+    );
+
+    // Removing the standalone worktree space's checkout closes sp-loose whole.
+    fs::write(f.root.join("calls.jsonl"), "").unwrap();
+    let out2 = f
+        .command()
+        .env("JIRA_TOKEN", "dummy")
+        .env("GITLAB_TOKEN", "dummy")
+        .args(["done", "--tree", "loose-space", "--force", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(!loose_tree.exists());
+    let calls2 = f.calls();
+    assert!(
+        calls2.iter().any(|c| c[0] == "herdr-app"
+            && c[1][0] == "do"
+            && c[1][1] == "space.close"
+            && c[1][2].as_str().unwrap().contains("sp-loose")),
+        "standalone worktree space must be closed: {calls2:?}"
+    );
 }

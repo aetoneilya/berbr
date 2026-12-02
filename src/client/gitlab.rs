@@ -18,7 +18,8 @@ impl GitLab {
         let headers = HeaderMap::from_iter([(HeaderName::from_static("private-token"), token)]);
         let client = Client::builder()
             .default_headers(headers)
-            .timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(GitLab {
